@@ -321,6 +321,7 @@ ARG TARGETARCH
 ARG DEV_VERSION
 ARG DUMB_API_VERSION
 ARG ZURG_REF=main
+ARG DUMB_FRONTEND_REPO=nicocapalbo/dmbdb
 ARG DUMB_FRONTEND_SOURCE_KIND
 ARG DUMB_FRONTEND_REF
 ARG DUMB_FRONTEND_SHA
@@ -330,7 +331,7 @@ LABEL name="DUMB" \
       url="https://github.com/I-am-PUID-0/DUMB" \
       maintainer="I-am-PUID-0" \
       org.opencontainers.image.licenses="GPL-3.0-only" \
-      io.github.dumb.frontend.repository="nicocapalbo/dmbdb" \
+      io.github.dumb.frontend.repository="${DUMB_FRONTEND_REPO}" \
       io.github.dumb.frontend.source-kind="${DUMB_FRONTEND_SOURCE_KIND}" \
       io.github.dumb.frontend.requested-ref="${DUMB_FRONTEND_REF}" \
       io.github.dumb.frontend.revision="${DUMB_FRONTEND_SHA}" \
