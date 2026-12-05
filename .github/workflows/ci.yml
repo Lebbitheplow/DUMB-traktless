@@ -15,6 +15,8 @@ on:
       - "pyproject.toml"
       - "poetry.lock"
       - ".github/workflows/**"
+      - ".github/.release-please-manifest.json"
+      - ".github/release-please-config.json"
   push:
     branches:
       - dev
@@ -28,6 +30,8 @@ on:
       - "pyproject.toml"
       - "poetry.lock"
       - ".github/workflows/**"
+      - ".github/.release-please-manifest.json"
+      - ".github/release-please-config.json"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -54,7 +58,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 #v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 #v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -81,8 +85,35 @@ jobs:
           PYTHONPYCACHEPREFIX: /tmp/dumb-pycache
         run: poetry run python -m compileall -q api utils tests scripts
 
+      - name: Install test system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tini gpgv gnupg ffmpeg
+          /usr/bin/ffmpeg -version
+
       - name: Unit tests
         run: poetry run python -m unittest discover -s tests
 
       - name: Security checks
         run: make security
+
+  dev-version-checks:
+    name: Dev version automation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Install the pinned release calculator
+        run: npm ci --prefix scripts/dev-version --ignore-scripts
+
+      - name: Dev release calculation regressions
+        run: npm test --prefix scripts/dev-version
+
+      - name: Release calculator dependency audit
+        run: npm audit --prefix scripts/dev-version --audit-level=moderate

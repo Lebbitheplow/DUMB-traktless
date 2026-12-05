@@ -3,6 +3,8 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import JSONResponse
 from typing import Optional, List, Dict, Any, Union
+from utils.installation_backup_codec import zstd_available
+
 from utils.dependencies import (
     get_process_handler,
     get_logger,
@@ -18,8 +20,19 @@ from utils.setup import (
     ensure_managed_postgres_database,
     read_nzbdav_install_info,
     setup_project,
+    _prepare_whisparr_profile_config,
 )
 from utils.core_services import has_core_service
+from utils.cli_debrid_runtime import (
+    cli_battery_is_embedded,
+    cli_battery_is_managed,
+    cli_battery_topology,
+)
+from utils.cli_source_capabilities import cli_mount_backend, cli_source_capability
+from utils.infinidysk_v2_support import versioned_capabilities, validate_candidate
+from utils.project_metadata import get_project_version
+from utils.runtime_paths import pyproject_file
+from utils.arrangement_catalog import service_metadata
 from utils.dependency_map import (
     build_conditional_dependency_map,
     filter_conditional_deps_for_instance,
@@ -50,12 +63,18 @@ from utils.infinidysk_migration_admission import (
     assert_infinidysk_external_mutation_reserved,
     infinidysk_namespace_migration_active,
     infinidysk_postgres_migration_active,
+    infinidysk_v2_jobs_active,
     release_infinidysk_external_mutation,
     reserve_infinidysk_external_mutation,
 )
 from utils.port_probe import is_port_available as _is_port_available
 from utils.versions import Versions
 from utils.install_cache import INSTALL_CACHE
+from utils.backup_storage import (
+    BackupStorageError,
+    is_backup_reference,
+    selected_backup_destination,
+)
 from utils.infinidysk_migration import (
     CLEANUP_CONFIRMATION,
     INFINIDYSK_MIGRATION_MANAGER,
@@ -203,12 +222,14 @@ class SymlinkRepairRequest(BaseModel):
 class SymlinkManifestBackupRequest(BaseModel):
     process_name: Optional[str] = None
     roots: Optional[List[str]] = None
-    backup_path: str
+    backup_path: Optional[str] = None
+    backup_destination_id: Optional[str] = None
     include_broken: Optional[bool] = True
 
 
 class SymlinkManifestRestoreRequest(BaseModel):
     process_name: Optional[str] = None
+    backup_destination_id: Optional[str] = None
     manifest_path: str
     dry_run: Optional[bool] = True
     overwrite_existing: Optional[bool] = False
@@ -357,7 +378,7 @@ STATIC_URLS_BY_KEY = {
     "pgadmin": "https://www.pgadmin.org",
     "postgres": "https://www.postgresql.org",
     "dumb_api_service": "https://github.com/I-am-PUID-0/DUMB",
-    "cli_battery": "https://github.com/godver3/cli_debrid/tree/main/cli_battery",
+    "cli_battery": "https://github.com/godver3/clyde/tree/v0.7.28/cli_battery",
     "plex": "https://www.plex.tv/",
     "jellyfin": "https://jellyfin.org",
     "emby": "https://emby.media",
@@ -376,6 +397,7 @@ STATIC_URLS_BY_KEY = {
     "pulsarr": "https://github.com/jamcalli/Pulsarr",
     "maintainerr": "https://github.com/Maintainerr/Maintainerr",
     "aiostreams": "https://github.com/Viren070/AIOStreams",
+    "audiobookshelf": "https://www.audiobookshelf.org",
     "mediastorm": "https://github.com/godver3/mediastorm",
     "altmount": "https://github.com/javi11/altmount",
     "traefik": "https://traefik.io/",
@@ -454,6 +476,7 @@ DEFAULT_SERVICE_PORTS = {
     "pulsarr": 3003,
     "maintainerr": 6246,
     "aiostreams": 3006,
+    "audiobookshelf": 13378,
     "mediastorm": 7777,
     "altmount": 8088,
     "traefik_proxy_admin": 3004,
@@ -497,6 +520,10 @@ def _effective_core_dependencies(
         else (CONFIG_MANAGER.config.get(core_key, {}) or {})
     )
 
+    if core_key == "infinidysk" and str(cfg.get("runtime_generation") or "1") == "2":
+        if cfg.get("mount_backend") == "fuse":
+            deps = [dep for dep in deps if dep != "rclone"]
+
     if core_key == "decypharr":
         mount_type = _normalize_dep_token(cfg.get("mount_type") or "")
         if not mount_type:
@@ -504,12 +531,60 @@ def _effective_core_dependencies(
         if mount_type in {"rclone", "dfs", "none"}:
             deps = [dep for dep in deps if dep != "rclone"]
 
+    if (
+        core_key == "cli_debrid"
+        and cfg.get("config_dir")
+        and cli_battery_is_embedded(cfg, CONFIG_MANAGER.get("cli_battery", {}) or {})
+    ):
+        deps = [dep for dep in deps if dep != "cli_battery"]
+
     if core_key == "riven_backend" and bool(
         cfg.get("branch_enabled") or str(cfg.get("commit_sha") or "").strip()
     ):
         deps = [dep for dep in deps if dep not in {"zurg", "rclone"}]
 
+    if core_key == "cli_debrid":
+        installed_layout = cli_battery_topology(cfg)
+        battery_config = CONFIG_MANAGER.get("cli_battery", {}) or {}
+        custom_battery = battery_config.get("enabled") and not cli_battery_is_managed(
+            cfg, battery_config
+        )
+        expected_embedded = installed_layout == "unknown" and (
+            cli_source_capability(cfg)["battery_mode"] == "embedded"
+            or cfg.get("battery_mode", "auto") == "embedded"
+        )
+        if not custom_battery and (
+            cli_battery_is_embedded(cfg, battery_config) or expected_embedded
+        ):
+            deps = [dep for dep in deps if dep != "cli_battery"]
+        if cli_mount_backend(cfg) != "zurg":
+            deps = [dep for dep in deps if dep not in {"zurg", "rclone"}]
+        if not cfg.get("use_phalanx_db", False):
+            deps = [dep for dep in deps if dep != "phalanx_db"]
+
     return deps
+
+
+def _native_infinidysk_rclone_owner(service, instances):
+    """Preserve the native wizard's owner; onboarding never creates a replacement."""
+    from utils.infinidysk_v2_topology import (
+        is_v2,
+        selected_topology,
+        validate_rclone_topology,
+        validate_selected_owners,
+    )
+
+    if not is_v2(service):
+        return None
+    if service.get("mount_backend", "rclone") == "fuse":
+        valid, error = validate_selected_owners(service, instances)
+        owner = None
+    else:
+        valid, error = validate_rclone_topology(service, instances)
+        owner = selected_topology(service, instances)[0]["instance"] if valid else None
+    if not valid:
+        raise HTTPException(status_code=409, detail=error)
+    return owner
 
 
 def _onboarding_core_dependencies(
@@ -549,7 +624,7 @@ CORE_SERVICE_NAMES = {
     "plex": "Plex Media Server",
     "jellyfin": "Jellyfin Media Server",
     "emby": "Emby Media Server",
-    "cli_debrid": "CLID",
+    "cli_debrid": "Clyde (formerly CLI Debrid)",
     "decypharr": "Decypharr",
     "infinidysk": "InfiniDysk",
     "altmount": "AltMount",
@@ -564,6 +639,7 @@ CORE_SERVICE_NAMES = {
     "profilarr": "Profilarr",
     "maintainerr": "Maintainerr",
     "aiostreams": "AIOStreams",
+    "audiobookshelf": "Audiobookshelf",
     "mediastorm": "mediastorm",
     "bazarr": "Bazarr",
     "tautulli": "Tautulli",
@@ -591,11 +667,12 @@ Riven Backend Service
 
 Documentation: https://dumbarr.com/services/core/riven-backend""",
     "cli_debrid": """\
-CLI Debrid Service
-- Lightweight, Python‑based downloader and streaming‑link creator.
+Clyde (formerly CLI Debrid)
+- Automates collection, release selection and streaming libraries for debrid and Usenet.
 - Integrates tightly with Real‑Debrid, Trakt, Plex, and various scraping services.
 - Automates media collection, quality upgrades, and webhook‑driven triggers.
-- Requires CLI Battery for metadata and optionally Phalanx DB for decentralized metadata.
+- Current Clyde sources include metadata Battery inside the application; older pinned CLI Debrid releases can still use standalone CLI Battery.
+- Choose Clyde's built-in mount, the existing Zurg/rclone arrangement, or an existing external mount. Existing native settings and library paths are preserved. Phalanx DB remains optional.
 
 Documentation: https://dumbarr.com/services/core/cli-debrid""",
     "decypharr": """\
@@ -727,6 +804,7 @@ OPTIONAL_POST_CORE = [
     "bazarr",
     "maintainerr",
     "aiostreams",
+    "audiobookshelf",
     "mediastorm",
     "cloudflared",
 ]
@@ -741,6 +819,7 @@ OPTIONAL_SERVICES = {
     "pulsarr": "Pulsarr",
     "maintainerr": "Maintainerr",
     "aiostreams": "AIOStreams",
+    "audiobookshelf": "Audiobookshelf",
     "mediastorm": "mediastorm",
     "traefik_proxy_admin": "Traefik Proxy Admin",
     "authelia": "Authelia",
@@ -813,6 +892,14 @@ AIOStreams
 - Requires a stable public HTTPS Base URL for installation on non-local Stremio clients.
 
 Documentation: https://dumbarr.com/services/optional/aiostreams""",
+    "audiobookshelf": """\
+Audiobookshelf
+- Self-hosted audiobook and podcast server with basic eBook support.
+- Organizes and streams libraries from folders already available inside DUMB.
+- Configure libraries and create the first administrator in Audiobookshelf's own UI.
+- Keeps SQLite configuration and metadata separate from the managed program files.
+
+Documentation: https://dumbarr.com/services/optional/audiobookshelf""",
     "mediastorm": """\
 mediastorm
 - Fully self-hosted streaming server for Debrid, Torrent, and Usenet sources.
@@ -861,6 +948,10 @@ CORE_SERVICE_DEBRID_PROVIDERS = {
 }
 
 SERVICE_OPTION_DESCRIPTIONS = {
+    "battery_mode": "Metadata layout: current Clyde integrates Battery; older CLI Debrid sources may require the standalone companion. Auto verifies the installed source.",
+    "use_phalanx_db": "Enable the optional PhalanxDB companion for this CLI arrangement.",
+    "whisparr_profiles": "Managed saved Whisparr profiles; version selection remembers separate SQLite libraries and release settings.",
+    "whisparr_version": "Whisparr version: v2 or v3 (Eros). Empty detects the existing version. DUMB remembers separate SQLite library profiles when switching; PostgreSQL requires separate instances.",
     "repo_owner": "GitHub username (owner) of the service repository.",
     "repo_name": "Name of the GitHub repository for the service.",
     "release_version_enabled": "Whether to pin to a specific release version.",
@@ -881,6 +972,7 @@ SERVICE_OPTION_DESCRIPTIONS = {
     "symlink_backup_interval": "Hours between scheduled symlink snapshot backups.",
     "symlink_backup_start_time": "24-hour start time for the symlink-backup schedule (HH:MM).",
     "symlink_backup_path": "Backup manifest destination template. Supports {timestamp}, {date}, {time}, {process_name}, {process_slug}.",
+    "backup_destination_id": "Explicit registered backup destination for symlink snapshots. Empty preserves the configured path; @default uses the saved shared default.",
     "symlink_backup_include_broken": "Include symlink entries whose targets currently do not exist in scheduled backups.",
     "symlink_backup_roots": "Optional roots list (array or comma/newline text) to scope scheduled symlink backups.",
     "symlink_backup_retention_count": "Number of scheduled backup manifests to retain per service template (0 disables pruning).",
@@ -903,6 +995,8 @@ SERVICE_OPTION_DESCRIPTIONS = {
     "postgres_log_db": "Optional PostgreSQL log database name. Leave blank for DUMB's per-instance default.",
     "core_service": "Specifies which core service(s) this service applies to; e.g., decypharr, infinidysk, altmount, combined values (decypharr,infinidysk), or none (blank). Legacy nzbdav values remain accepted.",
     "webdav_password": "Password for accessing the InfiniDysk WebDAV service. Leave blank to auto-generate.",
+    "runtime_generation": "InfiniDysk runtime generation. Use the guided 2.x workflow for an existing installation.",
+    "mount_backend": "InfiniDysk 2.x delivery through historical rclone or native FUSE. Choose during the guided transition.",
     "pinned_version": "The specific binary release version to deploy, or latest.",
     "tunnel_token": "Cloudflare Tunnel token used by cloudflared to connect this DUMB instance to Cloudflare.",
     "public_url": "Public HTTPS URL for the Authelia portal, such as https://auth.example.com.",
@@ -929,13 +1023,52 @@ def _basic_service_fields(
     return {
         key: value
         for key, value in config_block.items()
-        if key in BASIC_FIELDS and key not in hidden_fields
+        if (
+            key in BASIC_FIELDS
+            or (
+                service_key == "audiobookshelf"
+                and key in {"config_dir", "metadata_dir"}
+            )
+        )
+        and key not in hidden_fields
+    }
+
+
+def _service_option_choices(service_key, config):
+    if service_key != "cli_debrid":
+        return {}
+    mode = cli_source_capability(config)["battery_mode"]
+    layouts = (
+        [mode] if mode in {"embedded", "standalone"} else ["embedded", "standalone"]
+    )
+    return {
+        "battery_mode": [{"value": "auto", "label": "Automatic (recommended)"}]
+        + [
+            {
+                "value": layout,
+                "label": (
+                    "Integrated metadata Battery"
+                    if layout == "embedded"
+                    else "Standalone CLI Battery (legacy)"
+                ),
+            }
+            for layout in layouts
+        ],
+        "mount_backend": [
+            {"value": "auto", "label": "Automatic: preserve native settings"},
+            {"value": "builtin", "label": "Clyde built-in mount"},
+            {"value": "zurg", "label": "Managed Zurg and rclone"},
+            {"value": "external", "label": "Existing external mount"},
+        ],
     }
 
 
 ALIAS_TO_KEY = {v.lower(): k for k, v in CORE_SERVICE_NAMES.items()} | {
     v.lower(): k for k, v in OPTIONAL_SERVICES.items()
 }
+ALIAS_TO_KEY.update(
+    {"clid": "cli_debrid", "cli debrid": "cli_debrid", "clyde": "cli_debrid"}
+)
 
 
 def _display_update_status(config_key: str | None, status):
@@ -995,6 +1128,11 @@ def fetch_process(
                 "process_name": process_name,
                 "config": config,
                 "version": versions.display_version(config_key, version),
+                "installed_source": (
+                    versions.frontend_installed_source(config)
+                    if config_key == "dumb_frontend"
+                    else None
+                ),
                 "config_key": config_key,
                 "update_status": update_status,
                 "symlink_backup_status": symlink_backup_status,
@@ -2354,6 +2492,19 @@ async def restart_service(
     def restart():
         process_name = request.process_name
         logger.info(f"Received request to restart {process_name}")
+        key, instance_name = CONFIG_MANAGER.find_key_for_process(process_name)
+        if key == "whisparr":
+            from utils.whisparr_settings import (
+                WhisparrConfigurationError,
+                resolve_whisparr_version,
+            )
+
+            try:
+                resolve_whisparr_version(
+                    CONFIG_MANAGER.get_instance(instance_name, key)
+                )
+            except WhisparrConfigurationError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from None
         protection = media_protection.begin_planned(
             process_name, "restart", request.protection_override
         )
@@ -2363,6 +2514,22 @@ async def restart_service(
                 "process_name": process_name,
                 "media_protection": protection["preflight"],
             }
+
+        if key == "whisparr":
+            try:
+                _prepare_whisparr_profile_config(
+                    CONFIG_MANAGER.get_instance(instance_name, key), process_name
+                )
+            except Exception as error:
+                media_protection.complete_planned(
+                    protection.get("token"), success=False
+                )
+                detail = (
+                    str(error)
+                    if isinstance(error, WhisparrConfigurationError)
+                    else "Could not persist the prepared Whisparr profile."
+                )
+                raise HTTPException(status_code=400, detail=detail) from None
 
         try:
             process_handler.stop_process(process_name)
@@ -2760,6 +2927,8 @@ def _build_update_notice_entry(status: dict, process_entry: dict | None = None) 
         "previous_version": status.get("previous_version"),
         "available_version": available_version,
         "releases_behind": status.get("releases_behind"),
+        "configured_target_kind": status.get("configured_target_kind"),
+        "configured_target_installed": status.get("configured_target_installed"),
         "checked_at": status.get("checked_at"),
         "last_check_error": status.get("last_check_error"),
         "last_check_failed_at": status.get("last_check_failed_at"),
@@ -2930,6 +3099,23 @@ def symlink_backup_manifests(
     if not config:
         raise HTTPException(status_code=404, detail="Process not found")
 
+    backup_destination_id = selected_backup_destination(config)
+    if backup_destination_id:
+        from utils.symlink_repair import list_symlink_backup_manifests
+
+        try:
+            result = list_symlink_backup_manifests(
+                backup_destination_id, process_name, scheduled_only=True
+            )
+        except (BackupStorageError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        return {
+            "process_name": process_name,
+            "pattern": result["directory"] + "/*",
+            "manifests": result["files"][:200],
+            "count": result["count"],
+        }
+
     template = str(config.get("symlink_backup_path") or "").strip()
     pattern = _snapshot_filename_glob(process_name, template)
     filename_pattern = os.path.basename(pattern)
@@ -2978,7 +3164,23 @@ def symlink_manifest_files(
         description="Manifest path used to resolve directory for listing",
     ),
     current_user: str = Depends(get_optional_current_user),
+    backup_destination_id: Optional[str] = Query(None),
+    process_name: Optional[str] = Query(None),
 ):
+    if backup_destination_id or is_backup_reference(manifest_path or ""):
+        from utils.symlink_repair import list_symlink_backup_manifests
+
+        try:
+            return list_symlink_backup_manifests(
+                backup_destination_id,
+                process_name,
+                reference=(
+                    manifest_path if is_backup_reference(manifest_path or "") else None
+                ),
+            )
+        except (BackupStorageError, ValueError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+
     raw_path = _resolve_snapshot_manifest_path(manifest_path or "")
     directory = SYMLINK_SNAPSHOT_ROOT
 
@@ -3363,14 +3565,27 @@ async def symlink_manifest_backup(
 ):
     from utils.symlink_repair import backup_symlink_manifest
 
+    if not request.backup_path and not request.backup_destination_id:
+        raise HTTPException(
+            status_code=400, detail="Select a backup path or destination."
+        )
+    backup_options = {}
+    if request.backup_destination_id:
+        backup_options = {
+            "backup_destination_id": request.backup_destination_id,
+            "process_name": request.process_name,
+        }
     try:
         report = await run_in_threadpool(
             backup_symlink_manifest,
             request.roots,
             request.backup_path,
             bool(request.include_broken),
+            **backup_options,
         )
         return report
+    except BackupStorageError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from None
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Symlink manifest backup failed: {e}"
@@ -3387,6 +3602,16 @@ async def symlink_manifest_backup_async(
 
     if not api_state:
         raise HTTPException(status_code=500, detail="API state unavailable")
+    if not request.backup_path and not request.backup_destination_id:
+        raise HTTPException(
+            status_code=400, detail="Select a backup path or destination."
+        )
+    backup_options = {}
+    if request.backup_destination_id:
+        backup_options = {
+            "backup_destination_id": request.backup_destination_id,
+            "process_name": request.process_name,
+        }
 
     process_name = str(request.process_name or "symlink-manifest").strip()
     job_payload = api_state.create_symlink_job(
@@ -3394,6 +3619,7 @@ async def symlink_manifest_backup_async(
         operation="symlink_manifest_backup",
         metadata={
             "backup_path": request.backup_path,
+            "backup_destination_id": request.backup_destination_id,
             "include_broken": bool(request.include_broken),
             "roots": request.roots or [],
         },
@@ -3430,6 +3656,7 @@ async def symlink_manifest_backup_async(
                 request.backup_path,
                 bool(request.include_broken),
                 progress_callback,
+                **backup_options,
             )
             api_state.update_symlink_job(
                 job_id,
@@ -3503,6 +3730,11 @@ async def symlink_manifest_restore(
 ):
     from utils.symlink_repair import restore_symlink_manifest
 
+    restore_options = _symlink_restore_options(
+        request.process_name,
+        request.backup_destination_id,
+        request.manifest_path,
+    )
     mutation_token = None
     try:
         if not request.dry_run:
@@ -3515,10 +3747,17 @@ async def symlink_manifest_restore(
             bool(request.dry_run),
             bool(request.overwrite_existing),
             bool(request.restore_broken),
+            **restore_options,
         )
         return report
     except InfiniDyskMigrationAdmissionError as e:
         raise HTTPException(status_code=409, detail=str(e)) from None
+    except (BackupStorageError, ValueError) as error:
+        if is_backup_reference(request.manifest_path):
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        raise HTTPException(
+            status_code=500, detail=f"Symlink manifest restore failed: {error}"
+        ) from None
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Symlink manifest restore failed: {e}"
@@ -3540,9 +3779,14 @@ async def symlink_manifest_compare(
         50, ge=0, le=200, description="Maximum sample entries to return"
     ),
     current_user: str = Depends(get_optional_current_user),
+    process_name: Optional[str] = Query(None),
+    backup_destination_id: Optional[str] = Query(None),
 ):
     from utils.symlink_repair import preview_symlink_manifest_restore
 
+    restore_options = _symlink_restore_options(
+        process_name, backup_destination_id, manifest_path
+    )
     try:
         report = await run_in_threadpool(
             preview_symlink_manifest_restore,
@@ -3550,8 +3794,15 @@ async def symlink_manifest_compare(
             bool(overwrite_existing),
             bool(restore_broken),
             int(sample_limit),
+            **restore_options,
         )
         return report
+    except (BackupStorageError, ValueError) as error:
+        if is_backup_reference(manifest_path):
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        raise HTTPException(
+            status_code=500, detail=f"Symlink manifest compare failed: {error}"
+        ) from None
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Symlink manifest compare failed: {e}"
@@ -3569,6 +3820,11 @@ async def symlink_manifest_restore_async(
     if not api_state:
         raise HTTPException(status_code=500, detail="API state unavailable")
 
+    restore_options = _symlink_restore_options(
+        request.process_name,
+        request.backup_destination_id,
+        request.manifest_path,
+    )
     mutation_token = None
     try:
         if not request.dry_run:
@@ -3628,6 +3884,7 @@ async def symlink_manifest_restore_async(
                 bool(request.overwrite_existing),
                 bool(request.restore_broken),
                 progress_callback,
+                **restore_options,
             )
             api_state.update_symlink_job(
                 job_id,
@@ -3752,6 +4009,13 @@ def _validate_infinidysk_service_options(
     candidate.update(
         {key: value for key, value in options.items() if value is not None}
     )
+    safe, error = validate_candidate(
+        config_block,
+        candidate,
+        data_root=CONFIG_MANAGER.config.get("data_root") or "/data",
+    )
+    if not safe:
+        raise HTTPException(status_code=400, detail=error)
     from utils.service_postgres import validate_infinidysk_postgres_candidate_update
 
     postgres_config = CONFIG_MANAGER.config.get("postgres", {}) or {}
@@ -3777,6 +4041,22 @@ def _validate_postgres_service_options(config_block: dict, options: dict) -> Non
     infinidysk_config = CONFIG_MANAGER.config.get("infinidysk", {}) or {}
     if not isinstance(infinidysk_config, dict):
         return
+    if str(infinidysk_config.get("runtime_generation") or "1") == "2":
+        from utils.infinidysk_v2_runtime import native_database_url
+
+        if any(
+            config_block.get(key) != candidate.get(key)
+            for key in ("host", "port", "user", "password", "config_dir")
+        ):
+            url = native_database_url(
+                infinidysk_config, CONFIG_MANAGER.config.get("data_root") or "/data"
+            )
+            if str(url or "").startswith(("postgres:", "postgresql:")):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Native PostgreSQL connection changes need a coordinated provider maintenance operation.",
+                )
+        return
     safe, error = validate_infinidysk_postgres_candidate_update(
         infinidysk_config,
         infinidysk_config,
@@ -3790,6 +4070,35 @@ def _validate_postgres_service_options(config_block: dict, options: dict) -> Non
 def apply_service_options(
     config_block, options: dict, logger, *, service_key: str | None = None
 ):
+    if service_key == "whisparr":
+        from utils.whisparr_profiles import plan_whisparr_profile
+        from utils.whisparr_settings import (
+            WhisparrConfigurationError,
+            resolve_whisparr_version,
+        )
+
+        candidate = copy.deepcopy(config_block)
+        candidate.update(
+            {key: value for key, value in options.items() if value is not None}
+        )
+        try:
+            _, instance_name = CONFIG_MANAGER.find_key_for_process(
+                config_block.get("process_name")
+            )
+            normalized = plan_whisparr_profile(
+                config_block, candidate, instance_name=instance_name
+            )
+            resolve_whisparr_version(normalized)
+            options = {
+                **options,
+                **{
+                    key: value
+                    for key, value in normalized.items()
+                    if key not in candidate or value != candidate[key]
+                },
+            }
+        except WhisparrConfigurationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
     if service_key in {"infinidysk", "postgres"}:
         with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
             if (
@@ -3815,7 +4124,7 @@ def apply_service_options(
                     continue
                 if config_block.get(key) != value:
                     logger.debug(
-                        f"Overriding '{key}' = '{value}' in service config for {config_block.get('process_name', 'Unknown Process')}"
+                        f"Updating field '{key}' for {config_block.get('process_name', 'Unknown Process')}"
                     )
                     config_block[key] = value
                     updated = True
@@ -3828,7 +4137,7 @@ def apply_service_options(
             continue
         if config_block.get(key) != value:
             logger.debug(
-                f"Overriding '{key}' = '{value}' in service config for {config_block.get('process_name', 'Unknown Process')}"
+                f"Updating field '{key}' for {config_block.get('process_name', 'Unknown Process')}"
             )
             config_block[key] = value
             updated = True
@@ -3845,6 +4154,21 @@ def _normalize_process_slug(value: str) -> str:
     slug = "".join(ch.lower() if ch.isalnum() else "-" for ch in str(value or ""))
     slug = slug.strip("-")
     return slug or "service"
+
+
+def _symlink_restore_options(process_name, backup_destination_id, manifest_path):
+    if not is_backup_reference(manifest_path):
+        return {}
+    if not backup_destination_id and process_name:
+        service = find_service_config(
+            getattr(CONFIG_MANAGER, "config", {}) or {}, process_name
+        )
+        if service:
+            backup_destination_id = selected_backup_destination(service)
+    return {
+        "process_name": process_name,
+        "backup_destination_id": backup_destination_id,
+    }
 
 
 def _symlink_manifest_glob_pattern(process_name: str, template: str) -> str:
@@ -3952,7 +4276,12 @@ def _purge_template_placeholders(
     changed = False
     template_names = set(tmpl_instances.keys())
     for name in list(instances.keys()):
-        if name in template_names and name != keep:
+        # Template-shaped names may belong to established live instances.
+        if (
+            name in template_names
+            and name != keep
+            and not instances[name].get("enabled")
+        ):
             del instances[name]
             changed = True
     if changed:
@@ -4266,6 +4595,11 @@ def _collect_process_entries() -> list[dict]:
                         "enabled": enabled,
                         "config": value,
                         "version": versions.display_version(config_key, version),
+                        "installed_source": (
+                            versions.frontend_installed_source(value)
+                            if config_key == "dumb_frontend"
+                            else None
+                        ),
                         "key": key,
                         "config_key": config_key,
                         "repo_url": repo_url,
@@ -4654,17 +4988,95 @@ def _run_startup(request: UnifiedStartRequest, updater, api_state, logger):
     with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
         namespace_blocked = infinidysk_namespace_migration_active()
         postgres_blocked = postgres_sensitive and infinidysk_postgres_migration_active()
-        if namespace_blocked or postgres_blocked:
+        native_blocked = infinidysk_v2_jobs_active()
+        if namespace_blocked or postgres_blocked or native_blocked:
             raise HTTPException(
                 status_code=409,
                 detail=(
                     "Onboarding cannot change configuration while an InfiniDysk "
                     "namespace migration is active or awaiting recovery. InfiniDysk "
                     "and PostgreSQL onboarding is also frozen during its guarded "
-                    "database migration."
+                    "database migration. Native InfiniDysk migration or recovery "
+                    "also owns its consumers until it is complete."
                 ),
             )
         return _run_startup_admitted(request, updater, api_state, logger)
+
+
+def _materialize_onboarding_resources(request: UnifiedStartRequest, logger):
+    """Publish the full desired instance set before any installer can link it."""
+    from utils.arrangement_plan import project_configuration
+
+    with open(CONFIG_MANAGER.default_config_path) as handle:
+        defaults = json.load(handle)
+    payload = request.model_dump()
+    entries = payload.get("core_services") or []
+    entries = [entries] if isinstance(entries, dict) else entries
+    for entry in entries:
+        key, instance = _resolve_startup_service(entry["name"])
+        if key:
+            entry["name"] = key
+            if instance and not entry.get("instance_name"):
+                entry["instance_name"] = instance
+    payload["core_services"] = entries
+    try:
+        proposed, resources = project_configuration(
+            payload, CONFIG_MANAGER.config, defaults
+        )
+    except ValueError as error:
+        raise HTTPException(400, detail=str(error)) from None
+    # Validate special migration/family contracts before publishing any proposed
+    # instance. A failed preflight must not enable half the requested stack.
+    for resource in resources:
+        key, instance = resource["service_key"], resource.get("instance_key")
+        candidate = proposed[key]["instances"][instance] if instance else proposed[key]
+        if key == "infinidysk":
+            _validate_infinidysk_service_options(
+                CONFIG_MANAGER.config.get(key, {}), candidate, service_key=key
+            )
+        elif key == "postgres":
+            _validate_postgres_service_options(
+                CONFIG_MANAGER.config.get(key, {}), candidate
+            )
+        elif key == "whisparr":
+            from utils.whisparr_profiles import plan_whisparr_profile
+            from utils.whisparr_settings import (
+                WhisparrConfigurationError,
+                resolve_whisparr_version,
+            )
+
+            existing = (
+                CONFIG_MANAGER.config.get(key, {})
+                .get("instances", {})
+                .get(instance, candidate)
+            )
+            try:
+                candidate = plan_whisparr_profile(
+                    existing, candidate, instance_name=instance
+                )
+                resolve_whisparr_version(candidate)
+            except WhisparrConfigurationError as error:
+                raise HTTPException(400, detail=str(error)) from None
+            proposed[key]["instances"][instance] = candidate
+    for resource in resources:
+        key = resource["service_key"]
+        CONFIG_MANAGER.config[key] = proposed[key]
+    # Source-mode Riven credentials do not pass through legacy Zurg/rclone.
+    for entry in entries:
+        key = entry["name"]
+        if key not in {"decypharr", "riven_backend"}:
+            continue
+        providers = entry.get("debrid_service") or []
+        secrets = entry.get("debrid_key") or []
+        providers = [providers] if isinstance(providers, str) else providers
+        secrets = [secrets] if isinstance(secrets, str) else secrets
+        for provider, secret in zip(providers, secrets):
+            if provider and secret:
+                CONFIG_MANAGER.config[key].setdefault("api_keys", {})[
+                    provider.strip().lower()
+                ] = secret
+    CONFIG_MANAGER.save_config()
+    logger.info("Prepared all selected service instances before startup.")
 
 
 def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logger):
@@ -4723,6 +5135,9 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
                     effective_options,
                     service_key=service_key,
                 )
+                _native_infinidysk_rclone_owner(
+                    config[service_key], config.get("rclone", {}).get("instances", {})
+                )
         if "infinidysk" in optional_services:
             effective_options = dict(
                 optional_service_options.get("infinidysk", {}) or {}
@@ -4733,6 +5148,9 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
                 effective_options,
                 service_key="infinidysk",
             )
+    # Validate migration/database admission before publishing any desired state.
+    # Materialize every selected instance before the first provider can start.
+    _materialize_onboarding_resources(request, logger)
     used_ports: dict[int, str] = {}
     _seed_used_ports(config, used_ports, logger)
 
@@ -4955,7 +5373,7 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
 
             dependencies = _effective_core_dependencies(config_key, effective_config)
 
-            if config_key == "decypharr":
+            if config_key in {"decypharr", "riven_backend"}:
                 # Persist provider API keys from onboarding/runtime requests so both
                 # Decypharr config patching and external_rclone reconciliation can
                 # build the correct provider set before startup.
@@ -4968,9 +5386,7 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
                     if api_keys_map.get(svc_name_lc) != svc_key:
                         api_keys_map[svc_name_lc] = svc_key
                         api_keys_updated = True
-                        logger.debug(
-                            "Set Decypharr API key for provider %s", svc_name_lc
-                        )
+                        logger.debug("Set provider credential for %s", config_key)
                 if api_keys_updated:
                     CONFIG_MANAGER.save_config()
 
@@ -4996,9 +5412,7 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
                 if mount_type in ("rclone", "dfs", "none", ""):
                     for svc_name, svc_key in zip(debrid_services, debrid_keys):
                         if svc_name and svc_key:
-                            logger.debug(
-                                f"Confirmed Decypharr embedded-mode API key for {svc_name.strip().lower()}: {svc_key[:4]}..."
-                            )
+                            logger.debug("Confirmed Decypharr provider credential.")
 
             logger.debug(f"Dependencies for '{config_key}': {dependencies}")
             post_core_rclone = config_key == "infinidysk" or (
@@ -5010,7 +5424,11 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
             # 4.1) Handle zurg/rclone dependencies for this core service (multi-instance support)
             #
             num_instances = max(len(debrid_services), 1)
-            if config_key == "decypharr":
+            native_infinidysk = (
+                config_key == "infinidysk"
+                and str(effective_config.get("runtime_generation", "1")) == "2"
+            )
+            if config_key == "decypharr" or native_infinidysk:
                 num_instances = 1
             for i in range(num_instances):
                 for dep in dependencies:
@@ -5042,6 +5460,10 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
                         instance_key = display.strip()
 
                         instances = config[dep]["instances"]
+                        if native_infinidysk and dep == "rclone":
+                            instance_key = _native_infinidysk_rclone_owner(
+                                effective_config, instances
+                            )
 
                         # Check if instance already exists
                         inst = instance_key if instance_key in instances else None
@@ -5051,12 +5473,13 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
                             if not inst_cfg.get("enabled"):
                                 inst_cfg["enabled"] = True
                                 CONFIG_MANAGER.save_config()
-                            apply_service_options(
-                                inst_cfg,
-                                core_service.service_options.get(inst, {}),
-                                logger,
-                                service_key=dep,
-                            )
+                            if not native_infinidysk:
+                                apply_service_options(
+                                    inst_cfg,
+                                    core_service.service_options.get(inst, {}),
+                                    logger,
+                                    service_key=dep,
+                                )
                             if (
                                 dep == "zurg"
                                 and service_type == "realdebrid"
@@ -5519,11 +5942,32 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
         except HTTPException as e:
             errors.append({"service": core_service.name, "error": e.detail})
 
+    integration_outcomes = []
+    # Provider-first setup must reconcile against the complete, started Arr set.
+    for provider in ("decypharr", "infinidysk"):
+        if not config.get(provider, {}).get("enabled"):
+            continue
+        try:
+            if provider == "decypharr":
+                from utils.decypharr_settings import patch_decypharr_config
+
+                patch_decypharr_config(result_collector=integration_outcomes)
+            else:
+                from utils.nzbdav_settings import patch_nzbdav_config
+
+                patch_nzbdav_config(result_collector=integration_outcomes)
+        except Exception:
+            logger.warning(
+                "Provider integration reconciliation is incomplete for %s.", provider
+            )
+
     try:
         from utils.altmount_settings import patch_altmount_arr_integration
 
         if config.get("altmount", {}).get("enabled"):
-            success, error = patch_altmount_arr_integration()
+            success, error = patch_altmount_arr_integration(
+                result_collector=integration_outcomes
+            )
             if not success and error:
                 logger.warning("AltMount Arr automation did not complete: %s", error)
     except Exception as e:
@@ -5602,7 +6046,13 @@ def _run_startup_admitted(request: UnifiedStartRequest, updater, api_state, logg
         )
 
     logger.info("Core services started successfully.")
-    return {"results": results, "errors": errors}
+    from dataclasses import asdict
+
+    return {
+        "results": results,
+        "errors": errors,
+        "integration_results": [asdict(item) for item in integration_outcomes],
+    }
 
 
 @process_router.get("/core-services")
@@ -5668,6 +6118,10 @@ async def get_core_services(
             svc_opt_desc[svc_key] = {
                 field: SERVICE_OPTION_DESCRIPTIONS[field] for field in opts.keys()
             }
+            if svc_key == "cli_debrid" and "mount_backend" in opts:
+                svc_opt_desc[svc_key][
+                    "mount_backend"
+                ] = "Auto preserves Clyde's existing native mount settings. Fresh supported Clyde sources use the built-in mount; Zurg uses DUMB's historical Zurg/rclone arrangement, and external uses your existing mount. Configure matching paths in Clyde before starting collection."
         # Instance option descriptions mirror BASIC_FIELDS
         instance_opt_desc: Dict[str, Dict[str, str]] = {}
         if supports_instances:
@@ -5678,13 +6132,21 @@ async def get_core_services(
 
         core_services.append(
             {
+                **service_metadata(key),
                 "name": display_name,
                 "key": key,
                 "dependencies": dependencies,
                 "description": desc,
                 "debrid_providers": providers,
+                "debrid_provider_optional": key == "cli_debrid",
                 "service_options": svc_opts,
                 "service_option_descriptions": svc_opt_desc,
+                "service_option_choices": {
+                    svc_key: _service_option_choices(
+                        svc_key, default_conf.get(svc_key, {})
+                    )
+                    for svc_key in svc_opts
+                },
                 "supports_instances": supports_instances,
                 "instance_options": instance_options,  # only populated if supports_instances
                 "instance_option_descriptions": instance_opt_desc,  # only populated if supports_instances
@@ -5793,9 +6255,18 @@ async def get_optional_services(
             if resolved_token:
                 svc_opts["tunnel_token"] = resolved_token
 
-        svc_opt_desc = {
-            field: SERVICE_OPTION_DESCRIPTIONS[field] for field in svc_opts.keys()
-        }
+        option_descriptions = dict(SERVICE_OPTION_DESCRIPTIONS)
+        if key == "audiobookshelf":
+            option_descriptions.update(
+                config_dir="Persistent local directory for Audiobookshelf's SQLite database and settings; NFS/SMB is unsupported.",
+                metadata_dir="Persistent Audiobookshelf directory for covers, streams, downloads, backups and metadata.",
+                release_version_enabled="Pin Audiobookshelf to an official published release instead of following latest.",
+                release_version="Official Audiobookshelf release: latest or an exact tag such as v2.37.1.",
+                branch_enabled="Build an official Audiobookshelf branch; use manual checks and Install configured branch to advance it.",
+                branch="Official Audiobookshelf branch to build, such as master.",
+                commit_sha="Pin Audiobookshelf to a full 40-character source commit from its official repository; overrides branch and release selection.",
+            )
+        svc_opt_desc = {field: option_descriptions[field] for field in svc_opts.keys()}
         if key == "mediastorm":
             if "release_version_enabled" in svc_opt_desc:
                 svc_opt_desc["release_version_enabled"] = (
@@ -5825,6 +6296,7 @@ async def get_optional_services(
 
         results.append(
             {
+                **service_metadata(key),
                 "name": display_name,
                 "key": key,
                 "description": OPTIONAL_SERVICES_DESCRIPTIONS.get(
@@ -5832,6 +6304,9 @@ async def get_optional_services(
                 ),
                 "service_options": svc_opts,
                 "service_option_descriptions": svc_opt_desc,
+                "service_option_choices": _service_option_choices(
+                    key, default_conf.get(key, {})
+                ),
                 "supports_instances": supports_instances,
                 "instance_options": instance_options,
                 "instance_option_descriptions": instance_opt_desc,
@@ -5953,6 +6428,10 @@ async def cleanup_install_cache(
 @process_router.get("/capabilities")
 async def get_capabilities(current_user: str = Depends(get_optional_current_user)):
     return {
+        **versioned_capabilities(get_project_version(pyproject_file())),
+        "setup_arrangements": True,
+        "setup_infinidysk_runtime_choices": True,
+        "setup_infinidysk_runtime_protocol": 1,
         "optional_only_onboarding": True,
         "optional_service_options": True,
         "manual_update_check": True,
@@ -5983,6 +6462,39 @@ async def get_capabilities(current_user: str = Depends(get_optional_current_user
         "symlink_manifest_restore_async": True,
         "symlink_manifest_compare": True,
         "symlink_backup_schedule": True,
+        "backup_storage_selection": True,
+        "backup_storage_protocol": 1,
+        "backup_storage_shared_permissions": True,
+        "backup_storage_profile_management": True,
+        "backup_storage_revalidation": True,
+        "backup_storage_management_protocol": 1,
+        "backup_storage_kinds": [
+            "symlink_manifest",
+            "infinidysk_v2_archive",
+            "installation_backup",
+        ],
+        "installation_backup": True,
+        "installation_backup_protocol": 1,
+        "installation_backup_services": True,
+        "installation_backup_services_protocol": 1,
+        "installation_backup_preview_status": True,
+        "installation_backup_cancellation": True,
+        "installation_backup_direct_start": True,
+        "installation_backup_phase_progress": True,
+        "installation_backup_compression": True,
+        "installation_backup_zstd": zstd_available(),
+        "installation_backup_shared_permissions": True,
+        "infinidysk_v2_migration_backup_storage": True,
+        "infinidysk_v2_cleanup": True,
+        "infinidysk_v2_cleanup_protocol": 1,
+        "infinidysk_v2_embedded_ui_adapter": True,
+        "infinidysk_v2_embedded_ui_protocol": 1,
+        "infinidysk_v2_runtime_updates": True,
+        "infinidysk_v2_runtime_updates_protocol": 1,
+        "infinidysk_v2_consumer_recovery": True,
+        "infinidysk_v2_consumer_recovery_protocol": 1,
+        "infinidysk_v2_postgres_prepare_target": True,
+        "infinidysk_v2_postgres_prepare_target_protocol": 1,
         "symlink_backup_manifest_list": True,
         "symlink_manifest_file_list": True,
         "arr_postgres_migration": True,

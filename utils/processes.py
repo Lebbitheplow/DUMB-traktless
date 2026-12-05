@@ -5,15 +5,40 @@ from utils.logger import (
     redact_sensitive_log_data,
 )
 from utils.config_loader import CONFIG_MANAGER
+from utils import infinidysk_v2_runtime
+from utils.infinidysk_v2_topology import suppress_rclone
+from utils.cli_debrid_runtime import (
+    cli_battery_is_managed,
+    cli_battery_topology,
+    prepare_cli_debrid_runtime,
+)
 from utils.wait_for_url import wait_for_urls
 from utils.notifications import notify_event
 from utils.service_health import ServiceHealthMonitor
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import shlex, os, time, signal, threading, subprocess, sys, uvicorn, socket, psutil, requests
+import pwd
 from json import dump
 
-STARTUP_TERMINAL_PHASES = {"ready", "degraded", "shutting_down"}
+STARTUP_TERMINAL_PHASES = {"ready", "degraded", "recovery_required", "shutting_down"}
+
+
+def _process_identity(user_id, group_id):
+    """Resolve groups before fork; let Popen drop credentials in the child."""
+    identity = {"user": user_id, "group": group_id}
+    if os.geteuid() == 0:
+        try:
+            username = pwd.getpwuid(user_id).pw_name
+        except KeyError:
+            groups = [group_id]
+        else:
+            groups = os.getgrouplist(username, group_id)
+        # Docker --group-add grants device access through the controller's
+        # supplementary groups. Preserve those explicit non-root grants too.
+        groups.extend(gid for gid in os.getgroups() if gid != 0)
+        identity["extra_groups"] = sorted(set(groups))
+    return identity
 
 
 def _immediate_exit_summary(stdout_output: str, stderr_output: str) -> str | None:
@@ -73,6 +98,7 @@ class ProcessHandler:
         self.processes = {}
         self.process_names = {}
         self.external_processes = {}
+        self._native_compatibility_proxies = {}
         self.subprocess_loggers = {}
         self._global_stdout = ""
         self._global_stderr = ""
@@ -93,6 +119,7 @@ class ProcessHandler:
         self.startup_completed_at = None
         self.startup_expected_services = set()
         self.startup_failures = {}
+        self.startup_maintenance_kind = None
         self.startup_lock = threading.RLock()
         self.startup_complete_event = threading.Event()
         self.startup_state_path = "/healthcheck/startup_state.json"
@@ -108,6 +135,7 @@ class ProcessHandler:
         with self.startup_lock:
             payload = {
                 "phase": self.startup_phase,
+                "maintenance_kind": getattr(self, "startup_maintenance_kind", None),
                 "started_at": self.startup_started_at,
                 "completed_at": self.startup_completed_at,
                 "expected_services": sorted(self.startup_expected_services),
@@ -154,13 +182,30 @@ class ProcessHandler:
             self.startup_failures = failures
             self.startup_completed_at = time.time()
             self.startup_phase = "degraded" if failures else "ready"
+            self.startup_maintenance_kind = None
             self.startup_complete_event.set()
+        self._write_startup_state()
+        return self.get_startup_status()
+
+    def set_recovery_required(self, failures, *, maintenance_kind=None):
+        """Terminal control-plane state which never enables background restarts."""
+        with self.startup_lock:
+            self.startup_failures = dict(failures or {})
+            self.startup_completed_at = time.time()
+            self.startup_phase = "recovery_required"
+            self.startup_maintenance_kind = (
+                "infinidysk_prepared"
+                if maintenance_kind == "infinidysk_prepared"
+                else None
+            )
+            self.startup_complete_event.clear()
         self._write_startup_state()
         return self.get_startup_status()
 
     def get_startup_status(self):
         with self.startup_lock:
             phase = self.startup_phase
+            maintenance_kind = getattr(self, "startup_maintenance_kind", None)
             expected = sorted(self.startup_expected_services)
             failures = dict(self.startup_failures)
             started_at = self.startup_started_at
@@ -168,6 +213,7 @@ class ProcessHandler:
         services = {name: self.get_service_readiness(name) for name in expected}
         return {
             "phase": phase,
+            "maintenance_kind": maintenance_kind,
             "terminal": phase in STARTUP_TERMINAL_PHASES,
             "started_at": started_at,
             "completed_at": completed_at,
@@ -340,6 +386,26 @@ class ProcessHandler:
             del self.external_processes[process_name]
             self._update_running_processes_file()
 
+    def _reconcile_cli_battery_runtime(self, cli_config):
+        battery = CONFIG_MANAGER.get("cli_battery", {}) or {}
+        if not cli_battery_is_managed(cli_config, battery):
+            return True, None
+        topology = cli_battery_topology(cli_config)
+        battery_name = battery.get("process_name") or "CLI Battery"
+        running = self._prefixed_name(battery_name) in self.process_names
+        if topology == "embedded":
+            if running:
+                self.stop_process(battery_name)
+                if self._prefixed_name(battery_name) in self.process_names:
+                    return (
+                        False,
+                        "The legacy CLI Battery process could not be stopped before launching embedded Battery.",
+                    )
+            return True, None
+        if topology == "standalone" and battery.get("enabled") and not running:
+            return self.start_process(battery_name)
+        return True, None
+
     def start_process(
         self,
         process_name,
@@ -348,6 +414,7 @@ class ProcessHandler:
         instance_name=None,
         suppress_logging=False,
         env=None,
+        prepared_only=False,
     ):
         """Start a process after a short migration-admission check.
 
@@ -368,6 +435,18 @@ class ProcessHandler:
             except Exception:
                 service_key = None
             if service_key:
+                if service_key == "cli_battery":
+                    cli_config = CONFIG_MANAGER.get("cli_debrid", {}) or {}
+                    battery = CONFIG_MANAGER.get("cli_battery", {}) or {}
+                    if cli_battery_is_managed(cli_config, battery):
+                        topology = cli_battery_topology(cli_config)
+                        if topology != "standalone":
+                            reason = (
+                                "CLI Battery is embedded in the installed CLI Debrid; no standalone process is needed."
+                                if topology == "embedded"
+                                else "CLI Battery standalone entrypoint is missing and the installed CLI Debrid embedded contract could not be verified; install or repair CLI Debrid first."
+                            )
+                            return False, reason
                 blocker = infinidysk_recovery_blocks_service(service_key, process_name)
                 if blocker:
                     self.logger.warning(
@@ -375,6 +454,16 @@ class ProcessHandler:
                         process_name,
                     )
                     return False, blocker
+        if prepared_only:
+            return self._start_process_admitted(
+                process_name,
+                config_dir=config_dir,
+                command=command,
+                instance_name=instance_name,
+                suppress_logging=suppress_logging,
+                env=env,
+                prepared_only=True,
+            )
         return self._start_process_admitted(
             process_name,
             config_dir=config_dir,
@@ -384,6 +473,15 @@ class ProcessHandler:
             env=env,
         )
 
+    def start_prepared_process(self, process_name):
+        """Start reviewed installed configuration without running installers.
+
+        Recovery owners validate the exact saved target/scope before this call.
+        Normal admission, configured dependency waits and process launch checks
+        still apply; absent installed artifacts fail instead of being rebuilt.
+        """
+        return self.start_process(process_name, prepared_only=True)
+
     def _start_process_admitted(
         self,
         process_name,
@@ -392,6 +490,7 @@ class ProcessHandler:
         instance_name=None,
         suppress_logging=False,
         env=None,
+        prepared_only=False,
     ):
         requested_env = dict(env) if isinstance(env, dict) else None
         internal_name = self._prefixed_name(process_name)
@@ -400,8 +499,9 @@ class ProcessHandler:
         skip_setup = {"pgAgent"}
         key = None
         config_for_wait = None
+        native_child = None
 
-        if process_name in skip_setup:
+        if prepared_only or process_name in skip_setup:
             self.logger.info(
                 f"{process_name} does not require setup. Skipping setup..."
             )
@@ -456,15 +556,77 @@ class ProcessHandler:
                 key, instance_name = CONFIG_MANAGER.find_key_for_process(process_name)
                 config = CONFIG_MANAGER.get_instance(instance_name, key)
                 config_for_wait = config
-                command = config.get("command", command)
+                if key in {"postgres", "pgadmin"}:
+                    # Initial setup supplies a prepared command explicitly.
+                    # Later name-only starts resolve the saved managed template,
+                    # while retaining any explicit command or working directory.
+                    command = command or config.get("command")
+                    config_dir = config_dir or config.get("config_dir")
+                else:
+                    command = config.get("command", command)
+                    config_dir = config.get("config_dir", config_dir)
                 self.logger.debug(f"Command for {process_name}: {command}")
-                config_dir = config.get("config_dir", config_dir)
                 suppress_logging = config.get("suppress_logging", suppress_logging)
                 env = {**(config.get("env", {}) or {}), **(env or {})}
 
             if config_for_wait is None:
                 key, instance_name = CONFIG_MANAGER.find_key_for_process(process_name)
                 config_for_wait = CONFIG_MANAGER.get_instance(instance_name, key)
+
+            if key == "postgres":
+                from utils.postgres_launch import postgres_launch_command
+
+                command = postgres_launch_command(
+                    command, config_dir, config_for_wait.get("config_file")
+                )
+
+            elif key == "pgadmin":
+                from utils.pgadmin_launch import pgadmin_launch_command
+
+                command = pgadmin_launch_command(command)
+
+            if key == "rclone" and suppress_rclone(
+                (CONFIG_MANAGER.get("infinidysk") or {}), config_for_wait
+            ):
+                return (
+                    False,
+                    "Associated rclone is inactive while InfiniDysk uses native FUSE",
+                )
+
+            if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config_for_wait):
+                success, error = infinidysk_v2_runtime.prepare_v2_launch(
+                    config_for_wait,
+                    user_id,
+                    group_id,
+                    data_root=(CONFIG_MANAGER.get("data_root") or "/data"),
+                    rclone_instances=(CONFIG_MANAGER.get("rclone") or {}).get(
+                        "instances", {}
+                    ),
+                    recover_stale_mount=True,
+                    logger=self.logger,
+                )
+                if not success:
+                    return False, error
+                command = [
+                    str(
+                        infinidysk_v2_runtime.runtime_dir(config_for_wait)
+                        / "infinidysk"
+                    )
+                ]
+                config_dir = infinidysk_v2_runtime.resolve_v2_data_dir(
+                    config_for_wait, (CONFIG_MANAGER.get("data_root") or "/data")
+                )
+
+            if key == "whisparr":
+                from utils.whisparr_settings import validate_whisparr_runtime
+
+                # Setup can replace the managed command while the caller still
+                # holds its old value. Validate and launch the prepared runtime.
+                command = config_for_wait.get("command") or command
+                config_dir = config_for_wait.get("config_dir") or config_dir
+                validate_whisparr_runtime(
+                    config_for_wait, command[0] if command else None
+                )
 
             if config_for_wait:
                 if config_for_wait.get("wait_for_dir"):
@@ -498,6 +660,23 @@ class ProcessHandler:
                             for mount_path in wait_mounts
                             if not os.path.ismount(mount_path)
                         ]
+                        from utils.infinidysk_v2_topology import delivery_mount_ready
+
+                        native = CONFIG_MANAGER.get("infinidysk") or {}
+                        native_path = os.path.normpath(
+                            native.get("mount_path") or "/mnt/debrid/infinidysk"
+                        )
+                        if infinidysk_v2_runtime.is_v2(native) and any(
+                            os.path.normpath(path) == native_path
+                            for path in wait_mounts
+                        ):
+                            if not delivery_mount_ready(
+                                native,
+                                (CONFIG_MANAGER.get("rclone") or {}).get(
+                                    "instances", {}
+                                ),
+                            ):
+                                missing = sorted(set(missing) | {native_path})
                         if not missing:
                             break
                         self.logger.info(
@@ -569,9 +748,25 @@ class ProcessHandler:
                     if not result:
                         return False, error
 
-            def preexec_fn():
-                os.setgid(group_id)
-                os.setuid(user_id)
+            clyde_supervised = False
+            if key == "cli_debrid" and isinstance(config_for_wait, dict):
+                launch_config = {
+                    **config_for_wait,
+                    "config_dir": config_dir,
+                    "env": {**(config_for_wait.get("env") or {}), **(env or {})},
+                }
+                success, error = prepare_cli_debrid_runtime(
+                    launch_config,
+                    CONFIG_MANAGER.get("data_root", "/data"),
+                    user_id,
+                    group_id,
+                )
+                if not success:
+                    return False, error
+                if not prepared_only:
+                    success, error = self._reconcile_cli_battery_runtime(launch_config)
+                    if not success:
+                        return False, error
 
             process_description = process_name
             self.logger.info(f"Starting {process_description} process")
@@ -612,7 +807,31 @@ class ProcessHandler:
                             f"Failed to patch Jellyfin system.xml port: {e}"
                         )
 
-            if key == "infinidysk" and isinstance(config_for_wait, dict):
+            if key == "cli_debrid" and isinstance(config_for_wait, dict):
+                from utils.clyde_runtime import prepare_clyde_launch
+
+                try:
+                    command, clyde_env = prepare_clyde_launch(
+                        {
+                            **config_for_wait,
+                            "config_dir": config_dir,
+                            "command": command,
+                            "env": env or {},
+                        },
+                        CONFIG_MANAGER.get("data_root", "/data"),
+                        user_id,
+                        group_id,
+                    )
+                    env = {**(env or {}), **clyde_env}
+                    clyde_supervised = bool(clyde_env)
+                except (OSError, ValueError) as error:
+                    return False, f"Clyde launch preparation failed: {error}"
+
+            if (
+                key == "infinidysk"
+                and isinstance(config_for_wait, dict)
+                and not infinidysk_v2_runtime.is_v2(config_for_wait)
+            ):
                 from utils.service_postgres import (
                     infinidysk_postgres_runtime_floor,
                     service_postgres_enabled,
@@ -695,6 +914,22 @@ class ProcessHandler:
             process_env = os.environ.copy()
             if env is not None:
                 process_env.update(env)
+            if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config_for_wait):
+                for name in list(process_env):
+                    if name.startswith(("INFINIDYSK_", "NZBDAV_CONFIG__")) or name in {
+                        "CONFIG_PATH",
+                        "DATABASE_PROVIDER",
+                        "DATABASE_CONNECTION_STRING",
+                    }:
+                        process_env.pop(name, None)
+                process_env.update(
+                    infinidysk_v2_runtime.build_v2_environment(
+                        config_for_wait,
+                        (CONFIG_MANAGER.get("data_root") or "/data"),
+                        user_id,
+                        group_id,
+                    )
+                )
 
             rclone_instances = CONFIG_MANAGER.get("rclone", {}).get("instances", {})
             enabled_rclone_processes = [
@@ -721,6 +956,10 @@ class ProcessHandler:
                 "bun_build",
                 "bun_migrate",
                 "python_env_setup",
+                "clyde_supervisor_setup",
+                "clyde_engine_build",
+                "clyde_dependency_repair",
+                "clyde_lxml_setup",
                 "install_requirements",
                 "setup_env_and_install",
                 "dotnet_env_restore",
@@ -762,6 +1001,7 @@ class ProcessHandler:
                 "pulsarr",
                 "maintainerr",
                 "aiostreams",
+                "audiobookshelf",
                 "mediastorm",
                 "altmount",
                 "traefik_proxy_admin",
@@ -810,17 +1050,30 @@ class ProcessHandler:
                 stdout_target = subprocess.DEVNULL
                 stderr_target = subprocess.DEVNULL
 
-            process = subprocess.Popen(
-                command,
-                stdout=stdout_target,
-                stderr=stderr_target,
-                start_new_session=True,
-                cwd=config_dir,
-                universal_newlines=True,
-                bufsize=1,
-                preexec_fn=(preexec_fn if not skip_preexec else None),
-                env=process_env,
-            )
+            popen_options = {
+                "stdout": stdout_target,
+                "stderr": stderr_target,
+                "start_new_session": True,
+                "cwd": config_dir,
+                "universal_newlines": True,
+                "bufsize": 1,
+                **({} if skip_preexec else _process_identity(user_id, group_id)),
+                "env": process_env,
+            }
+            if clyde_supervised:
+                from utils.clyde_pipes import clyde_popen
+
+                process = clyde_popen(
+                    command,
+                    capture_uid=user_id,
+                    capture_gid=group_id,
+                    **popen_options,
+                )
+            else:
+                process = subprocess.Popen(command, **popen_options)
+
+            if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config_for_wait):
+                native_child = process
 
             success, error = self._check_immediate_exit_and_log(
                 process,
@@ -838,6 +1091,28 @@ class ProcessHandler:
                 )
                 return False, error
 
+            if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config_for_wait):
+                from utils.infinidysk_v2_proxy import start_compatibility_proxy
+
+                previous = self._native_compatibility_proxies.pop(internal_name, None)
+                if previous is not None:
+                    previous.close()
+                try:
+                    proxy = start_compatibility_proxy(config_for_wait, process)
+                except (OSError, ValueError):
+                    self._signal_process_group(process, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self._signal_process_group(process, signal.SIGKILL)
+                        process.wait(timeout=5)
+                    return (
+                        False,
+                        "Could not bind the retained InfiniDysk backend compatibility listener",
+                    )
+                if proxy is not None:
+                    self._native_compatibility_proxies[internal_name] = proxy
+
             # Do not start competing pipe readers until the immediate-exit
             # check has had a chance to capture short-lived helper failures.
             # Starting these threads first can consume compiler stderr before
@@ -850,6 +1125,7 @@ class ProcessHandler:
                     file_logger=subprocess_file_logger,
                     access_logger=subprocess_access_logger,
                     log_to_main=log_to_main,
+                    service_key=key,
                 )
                 subprocess_logger.start_logging_stdout(process)
                 subprocess_logger.start_monitoring_stderr(
@@ -885,9 +1161,35 @@ class ProcessHandler:
 
             if process:
                 self._update_running_processes_file()
+            from utils.infinidysk_v2_arr_sync import schedule_arr_sync
+
+            schedule_arr_sync(self, key, config_for_wait)
+            from utils.infinidysk_v2_fuse_tuning import schedule_fuse_tuning
+
+            schedule_fuse_tuning(
+                self, key, config_for_wait, process, internal_name, CONFIG_MANAGER
+            )
             return True, None
 
         except Exception as e:
+            if native_child is not None:
+                proxy = self._native_compatibility_proxies.pop(internal_name, None)
+                if proxy is not None:
+                    proxy.close()
+                self.process_names.pop(internal_name, None)
+                self.processes.pop(native_child.pid, None)
+                try:
+                    if native_child.poll() is None:
+                        self._signal_process_group(native_child, signal.SIGTERM)
+                        try:
+                            native_child.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            self._signal_process_group(native_child, signal.SIGKILL)
+                            native_child.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    self.logger.error(
+                        "Native startup rollback could not verify child termination"
+                    )
             notify_event(
                 "service.start.failed",
                 "critical",
@@ -985,6 +1287,9 @@ class ProcessHandler:
                 internal_name = process_info.get("internal_name", process_name)
                 process_obj = process_info.get("process_obj")
                 managed_service = bool(process_info.get("managed_service"))
+                proxy = self._native_compatibility_proxies.pop(internal_name, None)
+                if proxy is not None:
+                    proxy.close()
                 intentional_stop = pid in self._intentional_stop_pids
                 self._intentional_stop_pids.discard(pid)
                 exit_code = None
@@ -1101,6 +1406,53 @@ class ProcessHandler:
             return None
 
     def stop_process(self, process_name, disable_restart=True):
+        from utils.installation_backup import installation_backup_blocker
+
+        if not self.shutting_down and installation_backup_blocker():
+            return False, "An installation backup/restore owns the managed lifecycle."
+        from utils.infinidysk_migration_admission import (
+            INFINIDYSK_MIGRATION_ADMISSION_LOCK,
+            infinidysk_v2_jobs_active,
+            infinidysk_v2_recovery_pending,
+        )
+
+        with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
+            key, _ = CONFIG_MANAGER.find_key_for_process(process_name)
+            sensitive = key in {
+                "infinidysk",
+                "postgres",
+                "rclone",
+                "plex",
+                "jellyfin",
+                "emby",
+                "sonarr",
+                "radarr",
+                "lidarr",
+                "readarr",
+                "whisparr",
+                "whisparr-v3",
+                "bazarr",
+            }
+            if sensitive and (
+                infinidysk_v2_jobs_active() or infinidysk_v2_recovery_pending()
+            ):
+                self.logger.warning(
+                    "Stop blocked while an InfiniDysk native migration owns the lifecycle"
+                )
+                return (
+                    False,
+                    "An InfiniDysk native migration owns the service lifecycle",
+                )
+        from utils.infinidysk_v2_fuse_tuning import cancel_fuse_tuning
+
+        if not cancel_fuse_tuning(self, process_name):
+            self.logger.error(
+                "Native stop refused because its FUSE tuning helper could not be reaped."
+            )
+            return (
+                False,
+                "FUSE tuning helper termination requires review; the native process was not signalled.",
+            )
         intentional_pid = None
         try:
             process_description = process_name
@@ -1206,6 +1558,9 @@ class ProcessHandler:
                     self.subprocess_loggers[internal_name].stop_monitoring_stderr()
                     del self.subprocess_loggers[internal_name]
                     self.logger.debug(f"Stopped logging for {process_description}")
+                proxy = self._native_compatibility_proxies.pop(internal_name, None)
+                if proxy is not None:
+                    proxy.close()
                 self.process_names.pop(internal_name, None)
                 process_info = self.processes.pop(process.pid, None)
                 if process_info:
@@ -1218,6 +1573,24 @@ class ProcessHandler:
                 self.logger.warning(
                     f"{process_description} was not found or has already been stopped."
                 )
+            native = CONFIG_MANAGER.get("infinidysk") or {}
+            if (
+                key == "infinidysk"
+                and infinidysk_v2_runtime.is_v2(native)
+                and native.get("mount_backend", "rclone") == "fuse"
+            ):
+                from utils.infinidysk_v2_topology import mount_path_released
+
+                if not mount_path_released(
+                    native.get("mount_path") or "/mnt/debrid/infinidysk"
+                ):
+                    self.logger.error(
+                        "Native process stopped but its delivery mount is still occupied; explicit owner recovery is required"
+                    )
+                    return (
+                        False,
+                        "Native delivery mount remains occupied; no unmount was attempted",
+                    )
         except Exception as e:
             self.logger.error(
                 f"Error occurred while stopping {process_description}: {e}"
@@ -1263,6 +1636,10 @@ class ProcessHandler:
             if "instances" in cfg and isinstance(cfg["instances"], dict):
                 for inst_cfg in cfg["instances"].values():
                     if isinstance(inst_cfg, dict) and inst_cfg.get("enabled"):
+                        if key == "rclone" and suppress_rclone(
+                            (CONFIG_MANAGER.get("infinidysk") or {}), inst_cfg
+                        ):
+                            continue
                         pname = inst_cfg.get("process_name")
                         if pname:
                             entries.setdefault(key, []).append(pname)
@@ -1304,7 +1681,9 @@ class ProcessHandler:
             # verified process-group SIGKILL path handles that child.
             policy.update(max_attempts=1, wait_timeout=10)
         elif key in ("cli_debrid",):
-            policy.update(max_attempts=2, wait_timeout=10)
+            # Clyde's optional native engine needs up to 30 seconds to unmount.
+            # Allow its scoped supervisor to finish before group escalation.
+            policy.update(max_attempts=2, wait_timeout=45)
         return policy
 
     def _log_postgres_connections(self):
@@ -1362,7 +1741,16 @@ class ProcessHandler:
             self.logger.warning("Failed to query PostgreSQL connections: %s", e)
 
     def shutdown(self, signum=None, frame=None, exit_code=0):
+        previous_shutdown = self.shutting_down
         self.shutting_down = True
+        from utils.infinidysk_v2_fuse_tuning import cancel_fuse_tuning
+
+        if not cancel_fuse_tuning(self):
+            self.shutting_down = previous_shutdown
+            self.logger.error(
+                "Shutdown refused because its FUSE tuning helper could not be reaped; managed processes and mounts were preserved."
+            )
+            return False
         with self.startup_lock:
             self.startup_phase = "shutting_down"
             self.startup_complete_event.set()
@@ -1382,6 +1770,7 @@ class ProcessHandler:
                     "pulsarr",
                     "maintainerr",
                     "aiostreams",
+                    "audiobookshelf",
                     "mediastorm",
                     "traefik_proxy_admin",
                     "authelia",
@@ -1516,6 +1905,10 @@ class ProcessHandler:
     def unmount_all(self):
         rclone_instances = CONFIG_MANAGER.get("rclone", {}).get("instances", {})
         for instance_name, instance_config in rclone_instances.items():
+            if suppress_rclone(
+                (CONFIG_MANAGER.get("infinidysk") or {}), instance_config
+            ):
+                continue
             if instance_config.get("enabled", False):
                 rclone_dir = instance_config.get("mount_dir")
                 rclone_mount_name = instance_config.get("mount_name")
@@ -1756,9 +2149,13 @@ class ProcessHandler:
             INFINIDYSK_MIGRATION_ADMISSION_LOCK,
             infinidysk_namespace_migration_active,
             infinidysk_postgres_migration_active,
+            infinidysk_v2_jobs_active,
+            infinidysk_v2_recovery_pending,
         )
 
         with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
+            if infinidysk_v2_jobs_active() or infinidysk_v2_recovery_pending():
+                return True
             if infinidysk_namespace_migration_active():
                 return True
             try:
@@ -1782,6 +2179,10 @@ class ProcessHandler:
             state["next_restart_time"] = None
 
     def _maybe_schedule_restart(self, process_name, reason):
+        from utils.installation_backup import installation_backup_blocker
+
+        if installation_backup_blocker():
+            return
         if (
             self.shutting_down
             or not self.is_startup_complete()

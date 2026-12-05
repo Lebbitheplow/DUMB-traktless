@@ -1,7 +1,10 @@
 from utils.global_logger import logger
 from utils.download import Downloader
+from utils.infinidysk_release_line import infinidysk_commit_on_v1
+from utils.infinidysk_v2_runtime import is_v2, runtime_dir
 from utils.config_loader import CONFIG_MANAGER
 from utils.runtime_paths import pyproject_file
+from utils.frontend_source import read_installed_frontend_source
 import os, subprocess, json, re, requests, shlex, urllib.parse, ast
 
 PROFILARR_LEGACY_RELEASE_VERSION = "v1.1.4"
@@ -85,6 +88,14 @@ class Versions:
         if not sha:
             return None, error or "Unable to resolve release tag commit SHA."
         return f"{release_tag}-{sha[:8]}", None
+
+    @staticmethod
+    def frontend_installed_source(config=None):
+        """Image identity is supplementary; never change version/update policy."""
+        root = (
+            config.get("config_dir") if isinstance(config, dict) else None
+        ) or "/dumb/frontend"
+        return read_installed_frontend_source(root)
 
     @staticmethod
     def display_version(key: str | None, version: str | None) -> str | None:
@@ -246,8 +257,22 @@ class Versions:
                 is_file = True
             elif key == "infinidysk":
                 config = CONFIG_MANAGER.get("infinidysk") or {}
+                if is_v2(config):
+                    from utils.infinidysk_v2_runtime import installed_active_v2_version
+
+                    current = installed_active_v2_version(config)
+                    return current, (
+                        None
+                        if current
+                        else "Native runtime provenance could not be verified."
+                    )
                 version_path = os.path.join(
-                    config.get("config_dir") or "/infinidysk", "version.txt"
+                    (
+                        str(runtime_dir(config))
+                        if is_v2(config)
+                        else config.get("config_dir") or "/infinidysk"
+                    ),
+                    "version.txt",
                 )
                 is_file = True
             elif key == "tautulli":
@@ -303,6 +328,14 @@ class Versions:
                     config.get("config_dir", "/mediastorm"),
                     "runtime",
                     "version.txt",
+                )
+                is_file = True
+            elif key == "audiobookshelf":
+                config = CONFIG_MANAGER.get_instance(instance_name, key)
+                if not config:
+                    raise ValueError(f"Configuration for {process_name} not found.")
+                version_path = os.path.join(
+                    config.get("runtime_dir") or "/opt/audiobookshelf", "version.txt"
                 )
                 is_file = True
             elif key == "aiostreams":
@@ -580,6 +613,7 @@ class Versions:
                             or key == "maintainerr"
                             or key == "mediastorm"
                             or key == "aiostreams"
+                            or key == "audiobookshelf"
                             or key == "altmount"
                             or key == "traefik_proxy_admin"
                             or key == "authelia"
@@ -629,6 +663,9 @@ class Versions:
                     f.write(version)
             elif key == "infinidysk":
                 config = CONFIG_MANAGER.get("infinidysk") or {}
+                if is_v2(config):
+                    # Native markers are publisher provenance; never rewrite them.
+                    return None
                 version_path = version_path or os.path.join(
                     config.get("config_dir") or "/infinidysk", "version.txt"
                 )
@@ -696,6 +733,38 @@ class Versions:
     ):
         try:
             config = self._get_service_config_for_compare(key, instance_name)
+            if key == "infinidysk" and is_v2(config):
+                from utils.infinidysk_v2_runtime import (
+                    compare_v2_releases,
+                    installed_active_v2_version,
+                    resolve_v2_release,
+                    validate_active_v2_selection,
+                )
+
+                valid, error = validate_active_v2_selection(config)
+                current = installed_active_v2_version(config)
+                if not valid or not current:
+                    return False, {
+                        "message": error
+                        or "Native runtime provenance could not be verified.",
+                        "current_version": current,
+                        "latest_version": None,
+                    }
+                plan = resolve_v2_release(config)
+                order = compare_v2_releases(plan["release"], current)
+                return order > 0, {
+                    "message": (
+                        "Native release update is available."
+                        if order > 0
+                        else (
+                            "Native database downgrades are not supported."
+                            if order < 0
+                            else "No updates available."
+                        )
+                    ),
+                    "current_version": current,
+                    "latest_version": plan["release"],
+                }
             if key in (
                 "decypharr",
                 "infinidysk",
@@ -754,7 +823,11 @@ class Versions:
                     repo_owner, repo_name, "rc"
                 )
                 if rc_sha:
-                    latest_release_version = "rc"
+                    on_v1, reason = infinidysk_commit_on_v1(rc_sha, self.downloader)
+                    if on_v1:
+                        latest_release_version = "rc"
+                    elif on_v1 is None:
+                        error = f"infinidysk rc check failed: {reason}"
             if not latest_release_version and not error:
                 latest_release_version, error = self.downloader.get_latest_release(
                     repo_owner, repo_name, nightly=nightly, prerelease=prerelease
@@ -790,6 +863,31 @@ class Versions:
             else:
                 normalized_current = current_version
                 normalized_latest = latest_release_version
+            if key == "dumb_frontend" and not (nightly or prerelease):
+                # Image builds can contain the next frontend version before a
+                # stable tag exists. Branch/commit and explicit release targets
+                # are handled separately by the updater.
+                current_semver = re.fullmatch(
+                    r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?"
+                    r"(?:\+[0-9A-Za-z.-]+)?",
+                    str(current_version or "").strip(),
+                )
+                stable_semver = re.fullmatch(
+                    r"v?(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?",
+                    str(latest_release_version or "").strip(),
+                )
+                if current_semver and stable_semver:
+                    current_base = tuple(map(int, current_semver.group(1, 2, 3)))
+                    latest_base = tuple(map(int, stable_semver.group(1, 2, 3)))
+                    if current_base > latest_base or (
+                        current_base == latest_base and not current_semver.group(4)
+                    ):
+                        return False, {
+                            "message": "Installed frontend is current or ahead of the latest stable release",
+                            "current_version": current_version,
+                            "latest_version": latest_release_version,
+                            "releases_behind": 0,
+                        }
             if key == "dumb_api_service" and re.match(
                 r"^v?\d+(?:\.\d+){1,3}-dev\.\d+$",
                 str(current_version or "").strip(),

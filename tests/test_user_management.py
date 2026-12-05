@@ -4,7 +4,8 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import Mock, patch
+from pathlib import Path
+from unittest.mock import Mock, mock_open, patch
 
 
 def _install_stubs():
@@ -30,11 +31,58 @@ user_management = importlib.import_module("utils.user_management")
 
 
 class UserManagementSecurityTests(unittest.TestCase):
-    def _symlink_migration_calls(self, *, legacy_identity, config_dir):
+    def test_gpu_membership_adds_only_missing_existing_groups(self):
+        render = Mock(gr_gid=109, gr_mem=[])
+        video = Mock(gr_gid=44, gr_mem=["DUMB"])
+        with (
+            patch.object(user_management.os.path, "isdir", return_value=True),
+            patch.object(
+                user_management.pwd, "getpwnam", return_value=Mock(pw_gid=1000)
+            ),
+            patch.object(user_management.grp, "getgrnam", side_effect=[render, video]),
+            patch.object(user_management.subprocess, "run") as run,
+        ):
+            user_management.ensure_gpu_group_membership("DUMB")
+        run.assert_called_once_with(["usermod", "-aG", "render", "DUMB"], check=True)
+
+    def test_gpu_membership_skips_missing_device_and_missing_groups(self):
+        for device in (False, True):
+            with (
+                patch.object(user_management.os.path, "isdir", return_value=device),
+                patch.object(
+                    user_management.pwd, "getpwnam", return_value=Mock(pw_gid=1000)
+                ),
+                patch.object(user_management.grp, "getgrnam", side_effect=KeyError),
+                patch.object(user_management.subprocess, "run") as run,
+            ):
+                user_management.ensure_gpu_group_membership("DUMB")
+            run.assert_not_called()
+
+    def test_existing_user_reconciles_gpu_groups_on_startup(self):
+        with (
+            patch.object(user_management.grp, "getgrgid"),
+            patch.object(user_management.pwd, "getpwnam"),
+            patch.object(user_management, "ensure_gpu_group_membership") as reconcile,
+            patch.object(user_management, "migrate_symlinks"),
+        ):
+            user_management.create_system_user()
+        reconcile.assert_called_once_with("DUMB")
+
+    def _symlink_migration_calls(
+        self,
+        *,
+        legacy_identity,
+        config_dir,
+        runtime_generation="1",
+        recovery_pending=False,
+    ):
         config = types.SimpleNamespace(
             get=lambda key, default=None: {
                 "data_root": "/data",
-                "infinidysk": {"config_dir": config_dir},
+                "infinidysk": {
+                    "config_dir": config_dir,
+                    "runtime_generation": runtime_generation,
+                },
             }.get(key, default),
             uses_legacy_infinidysk_identity=lambda: legacy_identity,
         )
@@ -43,6 +91,11 @@ class UserManagementSecurityTests(unittest.TestCase):
             patch.object(user_management, "config", config),
             patch.object(user_management, "is_mount", return_value=True),
             patch.object(user_management, "cleanup_broken_symlinks"),
+            patch.object(
+                user_management,
+                "_major_migration_recovery_pending",
+                return_value=recovery_pending,
+            ),
             patch.object(user_management, "migrate_and_symlink", migrate),
             patch.object(user_management.os.path, "lexists", return_value=False),
             patch.object(user_management.os.path, "exists", return_value=False),
@@ -57,6 +110,126 @@ class UserManagementSecurityTests(unittest.TestCase):
 
         self.assertIn(("/infinidysk", "/data/infinidysk"), calls)
         self.assertNotIn(("/nzbdav", "/data/nzbdav"), calls)
+        self.assertNotIn(("/cli_debrid/data", "/data/cli_debrid"), calls)
+
+    def test_native_generation_reboot_does_not_recreate_legacy_source(self):
+        calls = self._symlink_migration_calls(
+            legacy_identity=False, config_dir="/infinidysk", runtime_generation="2"
+        )
+        self.assertNotIn(("/infinidysk", "/data/infinidysk"), calls)
+        self.assertNotIn(("/nzbdav", "/data/nzbdav"), calls)
+        self.assertIn(("/plex", "/data/plex"), calls)
+
+    def test_interrupted_major_recovery_preserves_both_legacy_namespaces(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                calls = self._symlink_migration_calls(
+                    legacy_identity=legacy,
+                    config_dir="/nzbdav" if legacy else "/infinidysk",
+                    recovery_pending=True,
+                )
+                self.assertNotIn(("/infinidysk", "/data/infinidysk"), calls)
+                self.assertNotIn(("/nzbdav", "/data/nzbdav"), calls)
+                self.assertIn(("/plex", "/data/plex"), calls)
+
+    def test_cli_guard_precedes_broken_link_cleanup_and_other_migrations(self):
+        with (
+            patch.object(user_management, "is_mount", return_value=True),
+            patch.object(
+                user_management,
+                "_prepare_managed_cli_runtime",
+                side_effect=RuntimeError("refused CLI redirect"),
+            ),
+            patch.object(user_management, "cleanup_broken_symlinks") as cleanup,
+            patch.object(user_management, "migrate_and_symlink") as migrate,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "refused CLI redirect"):
+                user_management.migrate_symlinks()
+        cleanup.assert_not_called()
+        migrate.assert_not_called()
+
+    def test_cli_early_guard_skips_fresh_roots_and_disabled_cli_with_custom_battery(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            for cli, battery in (
+                ({"enabled": True, "config_dir": str(Path(tmp, "not-installed"))}, {}),
+                (
+                    {"enabled": False, "config_dir": tmp},
+                    {
+                        "enabled": True,
+                        "config_dir": tmp,
+                        "command": ["python", "operator_battery.py"],
+                    },
+                ),
+                ({"enabled": True, "config_dir": tmp}, "invalid"),
+            ):
+                values = {"cli_debrid": cli, "cli_battery": battery}
+                with (
+                    patch.object(
+                        user_management,
+                        "config",
+                        types.SimpleNamespace(
+                            get=lambda key, default=None: values.get(key, default)
+                        ),
+                    ),
+                    patch.object(
+                        user_management, "prepare_cli_debrid_runtime"
+                    ) as prepare,
+                ):
+                    user_management._prepare_managed_cli_runtime()
+                prepare.assert_not_called()
+
+    def test_new_user_uses_guarded_cli_preparation_instead_of_broad_cli_chown(self):
+        values = {"dumb": {"log_dir": "/log"}, "rclone": {"instances": {}}}
+        with (
+            patch.object(
+                user_management,
+                "config",
+                types.SimpleNamespace(
+                    get=lambda key, default=None: values.get(key, default)
+                ),
+            ),
+            patch.object(user_management.grp, "getgrgid"),
+            patch.object(user_management.pwd, "getpwnam", side_effect=KeyError),
+            patch.object(user_management.os.path, "exists", return_value=True),
+            patch.object(user_management.os, "makedirs"),
+            patch.object(user_management.os, "chown"),
+            patch.object(
+                user_management.os,
+                "stat",
+                return_value=types.SimpleNamespace(st_uid=1000, st_gid=1000),
+            ),
+            patch("builtins.open", mock_open()),
+            patch.object(user_management, "ensure_gpu_group_membership"),
+            patch.object(
+                user_management,
+                "_generate_user_password",
+                return_value="example-test-password",
+            ),
+            patch.object(
+                user_management, "_hash_user_password", return_value="example-test-hash"
+            ),
+            patch.object(user_management, "_set_user_password"),
+            patch.object(
+                user_management, "chown_recursive", return_value=(True, None)
+            ) as broad_chown,
+            patch.object(
+                user_management, "chown_startup_directory", return_value=(True, None)
+            ),
+            patch.object(
+                user_management, "_prepare_managed_cli_runtime"
+            ) as cli_prepare,
+            patch.object(user_management, "migrate_symlinks"),
+        ):
+            user_management.create_system_user()
+        cli_prepare.assert_called_once()
+        self.assertFalse(
+            any(
+                str(call.args[0]).startswith("/cli_debrid")
+                for call in broad_chown.call_args_list
+            )
+        )
 
     def test_legacy_install_does_not_create_an_unused_canonical_root(self):
         calls = self._symlink_migration_calls(
@@ -226,6 +399,215 @@ class UserManagementSecurityTests(unittest.TestCase):
 
             self.assertFalse(success)
             self.assertIn("unsafe link or mount", error)
+
+    def test_private_controller_state_names_are_preserved(self):
+        self.assertTrue(
+            {".dumb-setup", "installation-backups", "backup-storage"}
+            <= user_management.CONTROLLER_OWNED_CONFIG_ENTRIES
+        )
+
+    def test_private_controller_sgid_inheritance_is_normalized_after_safe_preflight(
+        self,
+    ):
+        for name in (".dumb-setup", "installation-backups", "backup-storage"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                parent = Path(temporary) / "config"
+                parent.mkdir(mode=0o700)
+                parent.chmod(0o2700)
+                root = parent / name
+                root.mkdir(mode=0o700)
+                nested = root / "jobs"
+                nested.mkdir(mode=0o700)
+                record = nested / "retained.json"
+                payload = b'{"retained":"private-state"}'
+                record.write_bytes(payload)
+                record.chmod(0o600)
+                self.assertEqual(root.stat().st_mode & 0o7777, 0o2700)
+                self.assertEqual(nested.stat().st_mode & 0o7777, 0o2700)
+                with patch.object(user_management.os, "fchown") as ownership:
+                    ok, message = user_management._repair_private_controller_tree(
+                        str(root),
+                        os.geteuid(),
+                        os.getegid(),
+                        os.geteuid(),
+                        os.getegid(),
+                    )
+                self.assertTrue(ok, message)
+                ownership.assert_not_called()
+                self.assertEqual(root.stat().st_mode & 0o7777, 0o700)
+                self.assertEqual(nested.stat().st_mode & 0o7777, 0o700)
+                self.assertEqual(record.stat().st_mode & 0o7777, 0o600)
+                self.assertEqual(record.read_bytes(), payload)
+                self.assertEqual(parent.stat().st_mode & 0o7777, 0o2700)
+
+    def test_sgid_directory_never_authorizes_shared_or_special_payload_repair(self):
+        for mode in (0o640, 0o604, 0o2600, 0o4600):
+            with (
+                self.subTest(mode=oct(mode)),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary) / "installation-backups"
+                root.mkdir(mode=0o700)
+                root.chmod(0o2700)
+                record = root / "active.json"
+                payload = b'{"retained":"private-value"}'
+                record.write_bytes(payload)
+                record.chmod(mode)
+                with (
+                    patch.object(user_management.os, "fchown") as ownership,
+                    patch.object(user_management.os, "fchmod") as permissions,
+                ):
+                    ok, message = user_management._repair_private_controller_tree(
+                        str(root),
+                        os.geteuid(),
+                        os.getegid(),
+                        os.geteuid(),
+                        os.getegid(),
+                    )
+                self.assertFalse(ok)
+                self.assertIn(f"mode {mode:04o}", message)
+                self.assertNotIn("private-value", message)
+                ownership.assert_not_called()
+                permissions.assert_not_called()
+                self.assertEqual(root.stat().st_mode & 0o7777, 0o2700)
+                self.assertEqual(record.stat().st_mode & 0o7777, mode)
+                self.assertEqual(record.read_bytes(), payload)
+
+    def test_private_owner_diagnostics_distinguish_uid_from_gid(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "installation-backups"
+            root.mkdir(mode=0o700)
+            for uid, gid, expected in (
+                (os.geteuid() + 1, os.getegid(), "owner UID"),
+                (os.geteuid(), os.getegid() + 1, "owner GID"),
+            ):
+                with (
+                    self.subTest(expected=expected),
+                    patch.object(user_management.os, "fchown") as ownership,
+                ):
+                    ok, message = user_management._repair_private_controller_tree(
+                        str(root), uid, gid, uid + 1, gid
+                    )
+                self.assertFalse(ok)
+                self.assertIn(expected, message)
+                ownership.assert_not_called()
+
+    def test_private_tree_preflight_refuses_unsafe_entries_before_any_chown(self):
+        for unsafe in ("symlink", "hardlink", "shared_mode", "special"):
+            with self.subTest(unsafe=unsafe), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp) / ".dumb-setup"
+                root.mkdir(mode=0o700)
+                record = root / "run-record.json"
+                record.write_text('{"retained":true}')
+                record.chmod(0o600)
+                if unsafe == "symlink":
+                    (root / "unsafe").symlink_to(record)
+                elif unsafe == "hardlink":
+                    os.link(record, root / "unsafe")
+                elif unsafe == "shared_mode":
+                    record.chmod(0o640)
+                else:
+                    os.mkfifo(root / "unsafe", 0o600)
+                with patch.object(user_management.os, "fchown") as change:
+                    ok, message = user_management._repair_private_controller_tree(
+                        str(root),
+                        os.geteuid() + 1,
+                        os.getegid() + 1,
+                        os.geteuid(),
+                        os.getegid(),
+                    )
+                self.assertFalse(ok)
+                self.assertIn("controller UID", message)
+                self.assertIn("Preserve existing records", message)
+                change.assert_not_called()
+                self.assertEqual(record.read_text(), '{"retained":true}')
+
+    def test_private_tree_foreign_owner_and_mount_identity_fail_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / ".dumb-setup"
+            root.mkdir(mode=0o700)
+            record = root / "run-record.json"
+            record.write_text("{}")
+            record.chmod(0o600)
+            with patch.object(user_management.os, "fchown") as change:
+                ok, _ = user_management._repair_private_controller_tree(
+                    str(root),
+                    os.geteuid() + 1,
+                    os.getegid(),
+                    os.geteuid() + 2,
+                    os.getegid(),
+                )
+                self.assertFalse(ok)
+                change.assert_not_called()
+            with (
+                patch.object(
+                    user_management, "_controller_state_mount_id", side_effect=[1, 1, 2]
+                ),
+                patch.object(user_management.os, "fchown") as change,
+            ):
+                ok, _ = user_management._repair_private_controller_tree(
+                    str(root),
+                    os.geteuid(),
+                    os.getegid(),
+                    os.geteuid(),
+                    os.getegid(),
+                )
+                self.assertFalse(ok)
+                change.assert_not_called()
+
+    def test_private_state_never_uses_service_recursive_chown(self):
+        for name in (".dumb-setup", "installation-backups", "backup-storage"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                protected = Path(temp) / name
+                protected.mkdir(mode=0o700)
+                with (
+                    patch.object(
+                        user_management,
+                        "_repair_private_controller_tree",
+                        return_value=(True, None),
+                    ) as repair,
+                    patch.object(user_management, "chown_recursive") as service_chown,
+                ):
+                    ok, error = user_management.chown_startup_directory(
+                        temp,
+                        os.geteuid(),
+                        os.getegid(),
+                        controller_owned_entries=user_management.CONTROLLER_OWNED_CONFIG_ENTRIES,
+                    )
+                self.assertTrue(ok, error)
+                repair.assert_called_once_with(
+                    str(protected),
+                    os.geteuid(),
+                    os.getegid(),
+                    os.geteuid(),
+                    os.getegid(),
+                )
+                service_chown.assert_not_called()
+
+    @unittest.skipUnless(
+        os.geteuid() == 0,
+        "Requires root only to create the historical managed-owner fixture",
+    )
+    def test_recorded_managed_owner_regression_repairs_without_changing_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / ".dumb-setup"
+            root.mkdir(mode=0o700)
+            record = root / ("run-" + "a" * 32 + ".json")
+            payload = b'{"run_id":"retained","status":"partial"}'
+            record.write_bytes(payload)
+            record.chmod(0o600)
+            os.chown(record, 1001, 1001)
+            os.chown(root, 1001, 1001)
+            root.chmod(0o2700)
+            ok, error = user_management._repair_private_controller_tree(
+                str(root), os.geteuid(), os.getegid(), 1001, 1001
+            )
+            self.assertTrue(ok, error)
+            self.assertEqual(root.stat().st_uid, os.geteuid())
+            self.assertEqual(root.stat().st_mode & 0o7777, 0o700)
+            self.assertEqual(record.stat().st_uid, os.geteuid())
+            self.assertEqual(record.read_bytes(), payload)
+            self.assertEqual(record.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

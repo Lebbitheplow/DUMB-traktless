@@ -1,12 +1,43 @@
+from utils.whisparr_settings import (
+    WhisparrConfigurationError,
+    resolve_whisparr_version,
+    validate_whisparr_runtime,
+    whisparr_branch,
+    whisparr_repository,
+    whisparr_release_selector,
+)
 from utils import postgres
+from utils.tautulli_update import tautulli_persistent_excludes
 from utils.config_loader import CONFIG_MANAGER
+from utils.cli_debrid_runtime import (
+    cli_default_launch_is_managed,
+    prepare_cli_debrid_runtime,
+)
+from utils.cli_source_capabilities import cli_source_supports_builtin
 from utils.global_logger import logger
-from utils.download import Downloader
+from utils.download import Downloader, archive_overlay_recovery_paths
+from utils.infinidysk_release_line import (
+    infinidysk_commit_on_v1,
+    is_infinidysk_repository,
+    validate_infinidysk_release,
+    validate_infinidysk_source,
+)
+from utils import infinidysk_v2_runtime
+from utils.infinidysk_v2_topology import (
+    suppress_rclone,
+    validate_native_mount_target,
+    validate_selected_owners,
+)
 from utils.versions import Versions
 from utils.plex import PlexInstaller
 from utils.traefik_setup import get_traefik_proxy_url, setup_traefik
 from utils.user_management import chown_recursive, chown_single
 from utils.resource_limits import pnpm_concurrency
+from utils.bun_runtime import ensure_bun_runtime
+from utils.artifact_verification import (
+    ArtifactVerificationError,
+    verify_publisher_signature,
+)
 from utils.apt_lock import run_locked
 from utils.port_probe import is_port_available as _is_port_available
 from utils.private_files import atomic_write_private_text
@@ -33,6 +64,7 @@ from utils.service_postgres import (
 )
 from utils.riven_patches import apply_riven_patches
 from utils.zilean_dotnet import prepare_zilean_for_net10
+from utils.zurg_config import read_zurg_port, update_zurg_config
 from utils.mediastorm_installer import (
     MEDIASTORM_OCI_REFERENCE,
     MediaStormInstallError,
@@ -41,6 +73,18 @@ from utils.mediastorm_installer import (
     mediastorm_install_selector,
     mediastorm_runtime_ready,
     mediastorm_runtime_matches_selection,
+)
+from utils.audiobookshelf_installer import (
+    AudiobookshelfInstallError,
+    audiobookshelf_install_selector,
+    audiobookshelf_runtime_matches_selection,
+    audiobookshelf_runtime_ready,
+    install_audiobookshelf_runtime,
+    validate_audiobookshelf_node_runtime,
+)
+from utils.audiobookshelf_settings import (
+    AudiobookshelfConfigurationError,
+    audiobookshelf_launch_config,
 )
 from utils.aiostreams_installer import (
     AIOSTREAMS_OCI_REPOSITORY,
@@ -52,6 +96,7 @@ from utils.aiostreams_installer import (
 )
 from pathlib import Path
 import ast
+import signal
 import defusedxml.ElementTree as ET
 import symtable
 import yaml
@@ -132,6 +177,22 @@ _NZBDAV_SERVICE_PROVIDER = json.dumps(
     },
     separators=(",", ":"),
 )
+# These services resolve and install sources in their dedicated setup functions.
+# Shared setup and explicit manual installs must agree on this ownership boundary.
+SERVICE_MANAGED_SOURCE_KEYS = frozenset(
+    {
+        "emby",
+        "profilarr",
+        "aiostreams",
+        "audiobookshelf",
+        "sonarr",
+        "radarr",
+        "lidarr",
+        "prowlarr",
+        "readarr",
+        "whisparr",
+    }
+)
 COMMIT_PIN_SERVICE_KEYS = frozenset(
     {
         "dumb_frontend",
@@ -143,6 +204,7 @@ COMMIT_PIN_SERVICE_KEYS = frozenset(
         "tautulli",
         "pulsarr",
         "maintainerr",
+        "audiobookshelf",
         "neutarr",
         "profilarr",
         "seerr",
@@ -161,9 +223,65 @@ def _get_install_lock(key: str) -> threading.Lock:
     return lock
 
 
+def _prepare_whisparr_profile_config(config, process_name):
+    from utils.whisparr_profiles import prepare_whisparr_profile
+
+    user_id = CONFIG_MANAGER.get("puid")
+    group_id = CONFIG_MANAGER.get("pgid")
+    prepared = prepare_whisparr_profile(
+        config,
+        owner_ids=(
+            os.geteuid() if user_id is None else user_id,
+            os.getegid() if group_id is None else group_id,
+        ),
+    )
+    if prepared != config:
+        previous = dict(config)
+        config.clear()
+        config.update(prepared)
+        try:
+            CONFIG_MANAGER.save_config(process_name)
+        except Exception:
+            config.clear()
+            config.update(previous)
+            raise
+
+
 def _resolve_arr_install_dir(
     key: str, instance_name: str, instance: dict
 ) -> tuple[str, bool]:
+    if key in {"whisparr", "whisparr-v3"}:
+        resolve_whisparr_version(instance)
+        instance_slug = instance_name.lower().replace(" ", "_")
+        configured_instances = (CONFIG_MANAGER.get("whisparr") or {}).get(
+            "instances"
+        ) or {}
+        for configured_name in configured_instances:
+            if (
+                configured_name != instance_name
+                and configured_name.lower().replace(" ", "_") == instance_slug
+            ):
+                raise WhisparrConfigurationError(
+                    "Whisparr instance names map to the same managed runtime directory "
+                    "after case and space normalization. Rename one instance to a distinct "
+                    "name before installing; disabled instances may still own that runtime."
+                )
+        if (
+            instance_slug in {"", ".", ".."}
+            or "/" in instance_slug
+            or "\\" in instance_slug
+        ):
+            raise WhisparrConfigurationError(
+                "Whisparr instance name cannot form a safe installation directory."
+            )
+        install_dir = os.path.join("/opt/whisparr", "instances", instance_slug)
+        profiles = instance.get("whisparr_profiles") or {}
+        if any(
+            isinstance(profile, dict) and profile.get("initialized")
+            for profile in profiles.values()
+        ):
+            install_dir = os.path.join(install_dir, resolve_whisparr_version(instance))
+        return install_dir, True
     shared_dir = f"/opt/{key}"
     instance_slug = instance_name.lower().replace(" ", "_")
     instance_dir = os.path.join(shared_dir, "instances", instance_slug)
@@ -476,7 +594,6 @@ def _prepare_decypharr_source_tree(target_dir: str) -> tuple[bool, str | None]:
         "scripts",
         "testdata",
         "node_modules",
-        "main.go",
         "go.mod",
         "go.sum",
         "package.json",
@@ -489,9 +606,23 @@ def _prepare_decypharr_source_tree(target_dir: str) -> tuple[bool, str | None]:
         ".dumb_frontend_build_fingerprint",
     ]
     try:
+        if not os.path.exists(target_dir):
+            return True, None
+        # Upstream can remove or rename any root Go file. Leaving downgrade.go
+        # after its storage implementation was removed mixes two revisions and
+        # fails with undefined: storage.Downgrade.
+        with os.scandir(target_dir) as entries:
+            cleanup_targets.extend(
+                entry.name
+                for entry in entries
+                if entry.name.endswith(".go")
+                and (entry.is_file(follow_symlinks=False) or entry.is_symlink())
+            )
         for entry in cleanup_targets:
             path = os.path.join(target_dir, entry)
-            if os.path.isdir(path):
+            if os.path.islink(path):
+                os.remove(path)
+            elif os.path.isdir(path):
                 shutil.rmtree(path)
             elif os.path.isfile(path):
                 os.remove(path)
@@ -974,6 +1105,8 @@ def _update_persistent_excludes(
                 protect(f"{database}{suffix}")
         protect(target / "session.key")
 
+    if service_key == "tautulli" or repo_name == "tautulli":
+        return tautulli_persistent_excludes(target_dir, protected)
     return sorted(protected)
 
 
@@ -1169,24 +1302,37 @@ def _nzbdav_named_release_channel(config: dict) -> bool:
     return not any(character.isdigit() for character in release)
 
 
+def _validate_nzbdav_release_commit(config, release, commit):
+    if not is_infinidysk_repository(config.get("repo_owner"), config.get("repo_name")):
+        return True, None
+    return validate_infinidysk_release(release, downloader, resolved_commit=commit)
+
+
 def _resolve_nzbdav_release_selector(
     config: dict, requested_release: str | None
 ) -> tuple[str | None, str | None]:
     release_tag = str(requested_release or "latest").strip() or "latest"
     release_lower = release_tag.lower()
+    official = is_infinidysk_repository(
+        config.get("repo_owner"), config.get("repo_name")
+    )
     if release_lower not in {"latest", "prerelease"}:
+        if official:
+            supported, error = validate_infinidysk_release(release_tag, downloader)
+            if not supported:
+                return None, error
         return release_tag, None
 
-    if (
-        release_lower == "prerelease"
-        and str(config.get("repo_owner") or "").strip().lower() == "infinidysk"
-        and str(config.get("repo_name") or "").strip().lower() == "infinidysk"
-    ):
+    if release_lower == "prerelease" and official:
         rc_sha, _ = downloader.get_ref_commit_sha(
             config.get("repo_owner"), config.get("repo_name"), "rc"
         )
         if rc_sha:
-            return "rc", None
+            on_v1, reason = infinidysk_commit_on_v1(rc_sha, downloader)
+            if on_v1:
+                return "rc", None
+            if on_v1 is None:
+                return None, f"infinidysk rc check failed: {reason}"
 
     resolved_tag, error = downloader.get_latest_release(
         config.get("repo_owner"),
@@ -1336,6 +1482,12 @@ def _install_nzbdav_prebuilt_release(
             f"tag now points to {release_sha[:8]}",
         )
 
+    source_safe, source_error = _validate_nzbdav_release_commit(
+        config, release_tag, release_sha
+    )
+    if not source_safe:
+        return None, source_error
+
     staging_parent = _same_filesystem_staging_parent(target_dir)
     os.makedirs(staging_parent, exist_ok=True)
     candidate_dir = tempfile.mkdtemp(
@@ -1435,8 +1587,18 @@ def _install_nzbdav_prebuilt_release(
 
 
 def setup_release_version(process_handler, config, process_name, key):
+    if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config):
+        return infinidysk_v2_runtime.ensure_active_v2_runtime(
+            process_handler, process_name, config
+        )
     logger.info(f"Using release version {config['release_version']} for {process_name}")
 
+    if key in {"whisparr", "whisparr-v3"}:
+        try:
+            resolve_whisparr_version(config)
+            whisparr_release_selector(config)
+        except WhisparrConfigurationError as error:
+            return False, str(error)
     if key == "infinidysk":
         source_safe, source_error = _validate_infinidysk_postgres_source(config)
         if not source_safe:
@@ -1477,6 +1639,14 @@ def setup_release_version(process_handler, config, process_name, key):
             result["oci_reference"],
             result["image_digest"],
         )
+        return True, None
+
+    if key == "audiobookshelf":
+        try:
+            with _get_install_lock("audiobookshelf"):
+                install_audiobookshelf_runtime(config, force=True)
+        except AudiobookshelfInstallError as error:
+            return False, str(error)
         return True, None
 
     if key == "aiostreams":
@@ -1543,7 +1713,6 @@ def setup_release_version(process_handler, config, process_name, key):
             )
             if not release_safe:
                 return False, release_error
-        os.makedirs(target_dir, exist_ok=True)
         release_sha, release_sha_error = downloader.get_ref_commit_sha(
             config.get("repo_owner"),
             config.get("repo_name"),
@@ -1551,6 +1720,12 @@ def setup_release_version(process_handler, config, process_name, key):
         )
         if not release_sha:
             return False, release_sha_error
+        source_safe, source_error = _validate_nzbdav_release_commit(
+            config, resolved_release, release_sha
+        )
+        if not source_safe:
+            return False, source_error
+        os.makedirs(target_dir, exist_ok=True)
         nzbdav_release_marker = f"{resolved_release}-{release_sha[:8]}"
         nzbdav_requested_release = requested_release
         nzbdav_resolved_release = resolved_release
@@ -1803,10 +1978,33 @@ def setup_branch_version(process_handler, config, process_name, key):
             )
         return False
 
+    infinidysk_v1_verified = False
     if key == "infinidysk":
+        if infinidysk_v2_runtime.is_v2(config):
+            return False, "InfiniDysk 2.x does not support branch or commit installs"
         source_safe, source_error = _validate_infinidysk_postgres_source(config)
         if not source_safe:
             return False, source_error
+        pinned_commit = str(config.get("commit_sha") or "").strip().lower()
+        pinned_state = (
+            _read_branch_state(config["config_dir"], key) if pinned_commit else {}
+        )
+        # Was checked when installed; starting it downloads nothing new.
+        pinned_commit_installed = (
+            bool(pinned_commit)
+            and pinned_state.get("infinidysk_v1_verified") is True
+            and pinned_state.get("source_kind") == "commit"
+            and pinned_state.get("commit_sha") == pinned_commit
+            and pinned_state.get("repo_owner") == config.get("repo_owner")
+            and pinned_state.get("repo_name") == config.get("repo_name")
+            and _has_branch_runtime_artifacts(config["config_dir"], key)
+            and _commit_version_marker_matches(config["config_dir"], pinned_commit)
+        )
+        if not pinned_commit_installed:
+            source_safe, source_error = validate_infinidysk_source(config, downloader)
+            if not source_safe:
+                return False, source_error
+        infinidysk_v1_verified = True
 
     if key in [
         "bazarr",
@@ -1828,7 +2026,15 @@ def setup_branch_version(process_handler, config, process_name, key):
     if key == "zurg":
         return False, "Source branch and commit installs are not supported for Zurg."
     else:
-        os.makedirs(target_dir, exist_ok=True)
+        immutable_infinidysk_branch = (
+            key == "infinidysk"
+            and not commit_sha
+            and is_infinidysk_repository(
+                config.get("repo_owner"), config.get("repo_name")
+            )
+        )
+        if not immutable_infinidysk_branch:
+            os.makedirs(target_dir, exist_ok=True)
         if commit_sha:
             source_kind = "commit"
             source_ref = commit_sha
@@ -1843,14 +2049,33 @@ def setup_branch_version(process_handler, config, process_name, key):
             source_kind = "branch"
             source_ref = (config.get("branch") or "main").strip() or "main"
             logger.info("Using branch %s for %s", source_ref, process_name)
-            source_url, zip_folder_name = downloader.get_branch(
-                config["repo_owner"], config["repo_name"], source_ref
-            )
+            if immutable_infinidysk_branch:
+                current_sha, sha_error = _fetch_branch_head_sha(
+                    config["repo_owner"], config["repo_name"], source_ref
+                )
+                if not current_sha:
+                    return False, sha_error or f"Failed to resolve branch {source_ref}"
+                source_safe, source_error = validate_infinidysk_source(
+                    {**config, "commit_sha": current_sha}, downloader
+                )
+                if not source_safe:
+                    return False, source_error
+                source_url, zip_folder_name = downloader.get_commit(
+                    config["repo_owner"], config["repo_name"], current_sha
+                )
+            else:
+                source_url, zip_folder_name = downloader.get_branch(
+                    config["repo_owner"], config["repo_name"], source_ref
+                )
+                if not source_url:
+                    return False, f"Failed to fetch branch {source_ref}"
+                current_sha, sha_error = _fetch_branch_head_sha(
+                    config["repo_owner"], config["repo_name"], source_ref
+                )
             if not source_url:
                 return False, f"Failed to fetch branch {source_ref}"
-            current_sha, sha_error = _fetch_branch_head_sha(
-                config["repo_owner"], config["repo_name"], source_ref
-            )
+            if immutable_infinidysk_branch:
+                os.makedirs(target_dir, exist_ok=True)
             if not current_sha and sha_error:
                 logger.debug(
                     "Branch head SHA lookup failed for %s: %s. Continuing with install.",
@@ -1885,6 +2110,14 @@ def setup_branch_version(process_handler, config, process_name, key):
                             target_dir,
                             requested_selector=source_ref,
                             source_commit=current_sha,
+                        )
+                    if infinidysk_v1_verified and not previous_state.get(
+                        "infinidysk_v1_verified"
+                    ):
+                        _write_branch_state(
+                            target_dir,
+                            key,
+                            {**previous_state, "infinidysk_v1_verified": True},
                         )
                     logger.info(
                         "%s '%s' unchanged for %s (%s); skipping reinstall/setup.",
@@ -1948,9 +2181,12 @@ def setup_branch_version(process_handler, config, process_name, key):
             "maintainerr",
         }:
             branch_name = (config.get("branch") or "main").strip() or "main"
-            branch_sha, branch_sha_error = _fetch_branch_head_sha(
-                config["repo_owner"], config["repo_name"], branch_name
-            )
+            if immutable_infinidysk_branch:
+                branch_sha, branch_sha_error = current_sha, None
+            else:
+                branch_sha, branch_sha_error = _fetch_branch_head_sha(
+                    config["repo_owner"], config["repo_name"], branch_name
+                )
             if branch_sha:
                 branch_version = f"{branch_name}-{branch_sha[:8]}"
             else:
@@ -1999,7 +2235,7 @@ def setup_branch_version(process_handler, config, process_name, key):
                         "Failed to record the installed frontend branch revision: "
                         f"{marker_error}",
                     )
-            if source_kind == "branch":
+            if source_kind == "branch" and not immutable_infinidysk_branch:
                 current_sha, _ = _fetch_branch_head_sha(
                     config["repo_owner"], config["repo_name"], source_ref
                 )
@@ -2015,6 +2251,11 @@ def setup_branch_version(process_handler, config, process_name, key):
                         "branch": source_ref if source_kind == "branch" else None,
                         "commit_sha": current_sha,
                         "updated_at": int(time.time()),
+                        **(
+                            {"infinidysk_v1_verified": True}
+                            if infinidysk_v1_verified
+                            else {}
+                        ),
                     },
                 )
         if key == "infinidysk":
@@ -2059,8 +2300,9 @@ def additional_setup(process_handler, process_name, config, key):
             )
 
     if key == "cli_debrid":
-        utilities_dir = os.path.join(config["config_dir"], "utilities")
-        success, error = chown_recursive(utilities_dir, user_id, group_id)
+        success, error = prepare_cli_debrid_runtime(
+            config, CONFIG_MANAGER.get("data_root", "/data"), user_id, group_id
+        )
         if not success:
             return False, error
 
@@ -2279,6 +2521,32 @@ def _setup_project_inner(
     if not config:
         raise ValueError(f"Configuration for {process_name} not found.")
 
+    if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config):
+        if install_phase:
+            success, error = infinidysk_v2_runtime.ensure_active_v2_runtime(
+                process_handler, process_name, config
+            )
+            if not success:
+                return False, error
+        if configure_phase:
+            success, error = infinidysk_v2_runtime.configure_v2_runtime(
+                process_handler, process_name, config
+            )
+            if not success:
+                return False, error
+            CONFIG_MANAGER.save_config(process_name)
+            with process_handler.setup_tracker_lock:
+                process_handler.setup_tracker.add(process_name)
+        return True, None
+
+    if key in {"whisparr", "whisparr-v3"}:
+        try:
+            _prepare_whisparr_profile_config(config, process_name)
+            resolve_whisparr_version(config)
+            whisparr_release_selector(config)
+            _resolve_arr_install_dir(key, instance_name or "Default", config)
+        except WhisparrConfigurationError as error:
+            return False, str(error)
     if key == "infinidysk":
         source_safe, source_error = _validate_infinidysk_postgres_source(config)
         if not source_safe:
@@ -2427,17 +2695,7 @@ def _setup_project_inner(
                         process_name,
                         runtime_error or "runtime validation failed",
                     )
-            source_managed_by_service_setup = key in {
-                "emby",
-                "profilarr",
-                "aiostreams",
-                "sonarr",
-                "radarr",
-                "lidarr",
-                "prowlarr",
-                "readarr",
-                "whisparr",
-            }
+            source_managed_by_service_setup = key in SERVICE_MANAGED_SOURCE_KEYS
             if (
                 not bootstrap_installed
                 and not source_managed_by_service_setup
@@ -2589,11 +2847,12 @@ def _setup_project_inner(
                 logger.info(f"Copied .env from {src} to {dest}")
 
         if configure_phase and key == "infinidysk":
+            original_env = (config.get("env") or {}).copy()
+            original_webdav_password = config.get("webdav_password")
             webdav_password = (config.get("webdav_password") or "").strip()
             if not webdav_password:
                 webdav_password = secrets.token_urlsafe(24)
                 config["webdav_password"] = webdav_password
-                CONFIG_MANAGER.save_config(process_name)
                 logger.info("Generated InfiniDysk WebDAV password.")
 
             backend_port = str(config.get("backend_port", 8080))
@@ -2605,7 +2864,10 @@ def _setup_project_inner(
                 "PORT": str(config.get("frontend_port", 3000)),
                 "NODE_ENV": "production",
                 "BACKEND_URL": f"http://127.0.0.1:{backend_port}",
-                "FRONTEND_BACKEND_API_KEY": secrets.token_hex(32),
+                "FRONTEND_BACKEND_API_KEY": (
+                    str(original_env.get("FRONTEND_BACKEND_API_KEY") or "").strip()
+                    or secrets.token_hex(32)
+                ),
                 "SERVICE_PROVIDER": _NZBDAV_SERVICE_PROVIDER,
             }
             env = default_env.copy()
@@ -2637,9 +2899,47 @@ def _setup_project_inner(
                         "Failed to read InfiniDysk version file at %s", version_path
                     )
             config["env"] = env
+            infinidysk_config_changed = (
+                original_env != env
+                or original_webdav_password != config.get("webdav_password")
+            )
+
+        if configure_phase and key == "cli_debrid":
+            from utils.arrangement_discovery import sync_cli_phalanx_environment
+
+            previous_cli_env = copy.deepcopy(config.get("env"))
+            environment_had_key = "env" in config
+            phalanx_sync = sync_cli_phalanx_environment(
+                config, CONFIG_MANAGER.get("phalanx_db") or {}
+            )
+            if phalanx_sync["changed"]:
+                try:
+                    CONFIG_MANAGER.save_config(
+                        config.get("process_name") or "CLI Debrid"
+                    )
+                except Exception:
+                    if environment_had_key:
+                        config["env"] = previous_cli_env
+                    else:
+                        config.pop("env", None)
+                    raise
+            battery_cfg = CONFIG_MANAGER.get("cli_battery") or {}
+            if config.get("battery_mode", "auto") == "standalone" or (
+                config.get("battery_mode", "auto") == "auto"
+                and battery_cfg.get("enabled")
+            ):
+                # The parent consumes this port too. Dependencies may have been
+                # assigned a different port during onboarding collision checks.
+                battery_port = str(battery_cfg.get("port", 5001))
+                if (
+                    config.setdefault("env", {}).get("CLI_DEBRID_BATTERY_PORT")
+                    != battery_port
+                ):
+                    config["env"]["CLI_DEBRID_BATTERY_PORT"] = battery_port
+                    CONFIG_MANAGER.save_config()
 
         if configure_phase and config.get("env"):
-            env_changed = False
+            env_changed = key == "infinidysk" and infinidysk_config_changed
             for env_key, value in config["env"].items():
                 if not isinstance(value, str):
                     continue
@@ -2743,6 +3043,7 @@ def _setup_project_inner(
             copy_server_config(
                 "/config/server.json",
                 os.path.join(config["config_dir"], "config/server.json"),
+                owner=(user_id, group_id),
             )
 
             frontend_host = config.get("host") or "0.0.0.0"
@@ -2905,6 +3206,14 @@ def _setup_project_inner(
             )
             if not success:
                 return False, error
+        if key == "audiobookshelf":
+            success, error = setup_audiobookshelf(
+                process_handler,
+                install_only=install_phase and not configure_phase,
+                configure_only=configure_phase and not install_phase,
+            )
+            if not success:
+                return False, error
         if key == "aiostreams":
             success, error = setup_aiostreams(
                 process_handler,
@@ -3011,13 +3320,11 @@ def _setup_project_inner(
                     return False, error
 
         if key == "cli_debrid":
-            utilities_dir = os.path.join(
-                config.get("config_dir", "/cli_debrid"), "utilities"
+            success, error = prepare_cli_debrid_runtime(
+                config, CONFIG_MANAGER.get("data_root", "/data"), user_id, group_id
             )
-            if os.path.isdir(utilities_dir):
-                success, error = chown_recursive(utilities_dir, user_id, group_id)
-                if not success:
-                    return False, error
+            if not success:
+                return False, error
 
         if key == "bazarr":
             success, error = setup_bazarr(
@@ -3507,9 +3814,42 @@ def _binary_interpreter_exists(binary_path: str) -> bool:
 def _install_arr_binary(
     key, instance_name, instance, process_name, process_handler=None
 ):
-    install_dir, is_instance_dir = _resolve_arr_install_dir(
-        key, instance_name, instance
-    )
+    try:
+        install_dir, is_instance_dir = _resolve_arr_install_dir(
+            key, instance_name, instance
+        )
+    except WhisparrConfigurationError as error:
+        return False, str(error), instance.get("install_dir"), None, True
+    if key in {"whisparr", "whisparr-v3"}:
+        from utils.arr import ArrInstaller
+
+        binary_path = os.path.join(install_dir, "Whisparr", "Whisparr")
+        try:
+            whisparr_release_selector(instance)
+            installer = ArrInstaller(
+                "whisparr", install_dir=install_dir, whisparr_config=instance
+            )
+            with _get_install_lock("whisparr"):
+                existing_binary = _find_arr_binary(install_dir, "whisparr")
+                force_reinstall = bool(
+                    existing_binary and not _binary_interpreter_exists(existing_binary)
+                )
+                success, error = installer.install(force=force_reinstall)
+            if not success:
+                return False, error, install_dir, binary_path, True
+            resolved = _find_arr_binary(install_dir, "whisparr")
+            if not resolved:
+                return (
+                    False,
+                    "Whisparr binary missing after installation.",
+                    install_dir,
+                    binary_path,
+                    True,
+                )
+            validate_whisparr_runtime(instance, resolved)
+            return True, None, install_dir, resolved, True
+        except WhisparrConfigurationError as error:
+            return False, str(error), install_dir, binary_path, True
     binary_path = os.path.join(install_dir, key.capitalize(), f"{key.capitalize()}")
     pinned_version = (instance.get("pinned_version") or "").strip()
 
@@ -3843,11 +4183,24 @@ def setup_arr_instance(
 ):
     if install_only and configure_only:
         return False, "Invalid arr setup phase."
+    if key in {"whisparr", "whisparr-v3"}:
+        try:
+            _prepare_whisparr_profile_config(instance, process_name)
+            resolve_whisparr_version(instance)
+            whisparr_release_selector(instance)
+        except WhisparrConfigurationError as error:
+            return False, str(error)
     if configure_only:
-        install_dir, _ = _resolve_arr_install_dir(key, instance_name, instance)
-        binary_path = os.path.join(install_dir, key.capitalize(), f"{key.capitalize()}")
+        try:
+            install_dir, _ = _resolve_arr_install_dir(key, instance_name, instance)
+        except WhisparrConfigurationError as error:
+            return False, str(error)
+        binary_key = "whisparr" if key in {"whisparr", "whisparr-v3"} else key
+        binary_path = os.path.join(
+            install_dir, binary_key.capitalize(), binary_key.capitalize()
+        )
         if not os.path.exists(binary_path):
-            resolved = _find_arr_binary(install_dir, key)
+            resolved = _find_arr_binary(install_dir, binary_key)
             if resolved:
                 binary_path = resolved
                 logger.info("Resolved %s binary to %s", key.capitalize(), binary_path)
@@ -3860,7 +4213,16 @@ def setup_arr_instance(
         if not success:
             return False, error
 
-    if not install_only and instance.get("install_dir") != install_dir:
+    if key in {"whisparr", "whisparr-v3"}:
+        try:
+            validate_whisparr_runtime(instance, binary_path)
+        except WhisparrConfigurationError as error:
+            return False, str(error)
+    if (
+        not install_only
+        and key not in {"whisparr", "whisparr-v3"}
+        and instance.get("install_dir") != install_dir
+    ):
         instance["install_dir"] = install_dir
         CONFIG_MANAGER.save_config(process_name)
     config_dir = instance["config_dir"]
@@ -3880,6 +4242,24 @@ def setup_arr_instance(
     port = instance.get("port", 8989)
     loglevel = instance.get("log_level", "INFO").upper()
     ensure_arr_config(process_name, config_file, port, loglevel)
+    if key in {"whisparr", "whisparr-v3"}:
+        try:
+            tree = ET.parse(config_file)
+            root = tree.getroot()
+            owner, repo = whisparr_repository(instance)
+            for name, value in (
+                ("Branch", whisparr_branch(instance)),
+                ("GithubOwnerRepo", f"{owner}/{repo}"),
+            ):
+                element = root.find(name)
+                if element is None:
+                    element = root.makeelement(name, {})
+                    root.append(element)
+                element.text = value
+            tree.write(config_file)
+            chown_single(config_file, user_id, group_id)
+        except (WhisparrConfigurationError, OSError, ET.ParseError) as error:
+            return False, f"Failed configuring Whisparr update identity: {error}"
     try:
         apply_arr_postgres_config(
             key,
@@ -3896,6 +4276,19 @@ def setup_arr_instance(
         "--nobrowser",
         f"--data={config_dir}",
     ]
+    if key in {"whisparr", "whisparr-v3"}:
+        instance["install_dir"] = install_dir
+        if any(
+            profile.get("initialized")
+            for profile in (instance.get("whisparr_profiles") or {}).values()
+        ):
+            from utils.whisparr_profiles import plan_whisparr_profile
+
+            remembered = plan_whisparr_profile(
+                instance, instance, instance_name=instance_name
+            )
+            instance["whisparr_profiles"] = remembered["whisparr_profiles"]
+        CONFIG_MANAGER.save_config(process_name)
     if key == "prowlarr":
         try:
             from utils.prowlarr_settings import ensure_custom_indexers
@@ -3911,6 +4304,15 @@ def setup_arr_instance(
 
 def install_arr_instances(key, process_handler=None):
     instances = CONFIG_MANAGER.get(key, {}).get("instances", {}) or {}
+    if key in {"whisparr", "whisparr-v3"}:
+        try:
+            for instance_name, instance in instances.items():
+                if instance.get("enabled"):
+                    resolve_whisparr_version(instance)
+                    whisparr_release_selector(instance)
+                    _resolve_arr_install_dir(key, instance_name, instance)
+        except WhisparrConfigurationError as error:
+            return False, str(error)
     for instance_name, instance in instances.items():
         if not instance.get("enabled"):
             continue
@@ -4121,16 +4523,9 @@ def setup_bazarr(
             return True, None
 
         install_path = config.get("config_dir", "/opt/bazarr")
-        data_dir = "/bazarr/data"
-        configured_command = config.get("command") or []
-        if isinstance(configured_command, list):
-            try:
-                config_index = configured_command.index("--config")
-                configured_data_dir = str(configured_command[config_index + 1]).strip()
-                if configured_data_dir:
-                    data_dir = configured_data_dir
-            except (ValueError, IndexError):
-                pass
+        from utils.bazarr_paths import bazarr_data_directory
+
+        data_dir = bazarr_data_directory(config)
         bazarr_py_path = os.path.join(install_path, "bazarr.py")
 
         if not os.path.isfile(bazarr_py_path):
@@ -4662,6 +5057,21 @@ def setup_nzbdav(
     if not config:
         return False, "Configuration for InfiniDysk not found."
 
+    if infinidysk_v2_runtime.is_v2(config):
+        if install_only and configure_only:
+            return False, "Invalid InfiniDysk setup phase."
+        if not configure_only:
+            success, error = infinidysk_v2_runtime.ensure_active_v2_runtime(
+                process_handler, config.get("process_name", "InfiniDysk"), config
+            )
+            if not success:
+                return False, error
+        if not install_only:
+            return infinidysk_v2_runtime.configure_v2_runtime(
+                process_handler, config.get("process_name", "InfiniDysk"), config
+            )
+        return True, None
+
     logger.info("Starting InfiniDysk setup...")
 
     try:
@@ -4808,6 +5218,11 @@ def setup_nzbdav(
                     )
                     if not source_sha:
                         return False, source_sha_error
+                    source_safe, source_error = _validate_nzbdav_release_commit(
+                        config, resolved_release, source_sha
+                    )
+                    if not source_safe:
+                        return False, source_error
                     version_to_write = f"{resolved_release}-{source_sha[:8]}"
                     source_fallback_info = {
                         "requested_selector": str(release or "latest"),
@@ -6569,7 +6984,9 @@ def setup_tautulli(
 
     if needs_download:
         logger.warning("Tautulli not found at %s. Downloading...", tautulli_py_path)
-        exclude_dirs = _update_persistent_excludes(config, config_dir)
+        exclude_dirs = _update_persistent_excludes(
+            config, config_dir, service_key="tautulli"
+        )
         if config.get("clear_on_update"):
             success, error = clear_directory(config_dir, exclude_dirs)
             if not success:
@@ -8383,6 +8800,75 @@ def _validate_aiostreams_auth(config: dict) -> tuple[str | None, str | None]:
             "AIOStreams auth_password cannot contain commas or line breaks."
         )
     return username, password
+
+
+def _audiobookshelf_launch_configuration(config):
+    from utils.user_management import _filesystem_type
+
+    launch = audiobookshelf_launch_config(config)
+    filesystem = _filesystem_type(launch["config_dir"])
+    if filesystem in {"nfs", "nfs4", "cifs", "smb3", "smbfs"}:
+        raise AudiobookshelfConfigurationError(
+            "Audiobookshelf config_dir must use a local filesystem for SQLite; "
+            "select a local config directory instead of NFS or SMB."
+        )
+    validate_audiobookshelf_node_runtime()
+    return launch
+
+
+def setup_audiobookshelf(
+    process_handler, install_only: bool = False, configure_only: bool = False
+):
+    del process_handler
+    config = CONFIG_MANAGER.get("audiobookshelf")
+    if not config:
+        return False, "Audiobookshelf configuration not found."
+    if not config.get("enabled"):
+        return True, None
+    if install_only and configure_only:
+        return False, "Invalid Audiobookshelf setup phase."
+    try:
+        launch = _audiobookshelf_launch_configuration(config)
+        selector = audiobookshelf_install_selector(config)
+        runtime = launch["runtime_dir"]
+        matches = audiobookshelf_runtime_ready(runtime) and (
+            audiobookshelf_runtime_matches_selection(runtime, selector)
+        )
+        if not matches:
+            if configure_only:
+                return False, (
+                    "Audiobookshelf runtime is missing or does not match the selected "
+                    "source; run the install phase before configuration."
+                )
+            with _get_install_lock("audiobookshelf"):
+                install_audiobookshelf_runtime(config)
+        if install_only:
+            return True, None
+        for field in ("config_dir", "metadata_dir"):
+            directory = launch[field]
+            os.makedirs(directory, exist_ok=True)
+            _chown_recursive_if_needed(
+                directory, CONFIG_MANAGER.get("puid"), CONFIG_MANAGER.get("pgid")
+            )
+        previous = copy.deepcopy(config)
+        config.update(launch)
+        if config != previous:
+            try:
+                CONFIG_MANAGER.save_config(
+                    config.get("process_name") or "Audiobookshelf"
+                )
+            except Exception:
+                config.clear()
+                config.update(previous)
+                raise
+    except (
+        AudiobookshelfConfigurationError,
+        AudiobookshelfInstallError,
+        OSError,
+    ) as error:
+        return False, str(error)
+    logger.info("Audiobookshelf setup complete.")
+    return True, None
 
 
 def setup_aiostreams(
@@ -10289,7 +10775,7 @@ def setup_jellyfin(install_only: bool = False, configure_only: bool = False):
             dir_path, CONFIG_MANAGER.get("puid"), CONFIG_MANAGER.get("pgid")
         )
     logger.info("Setting up Jellyfin Media Server environment...")
-    config["command"] = [
+    command = [
         "/usr/lib/jellyfin/bin/jellyfin",
         "--datadir",
         os.path.join(config["config_dir"], "data"),
@@ -10300,6 +10786,9 @@ def setup_jellyfin(install_only: bool = False, configure_only: bool = False):
         "--logdir",
         os.path.join(config["config_dir"], "log"),
     ]
+    from utils.jellyfin_settings import configure_jellyfin_runtime
+
+    configure_jellyfin_runtime(config, command)
     try:
         from utils.jellyfin_settings import patch_jellyfin_config
 
@@ -10724,82 +11213,28 @@ def zurg_setup(install_only: bool = False, configure_only: bool = False):
 
 def update_port(config_file_path, instance_port):
     logger.debug(f"Updating port in {config_file_path} to {instance_port}")
-    with open(config_file_path, "r") as file:
-        lines = file.readlines()
-    with open(config_file_path, "w") as file:
-        for line in lines:
-            if line.strip().startswith("port:") or line.strip().startswith("# port:"):
-                file.write(f"port: {instance_port}\n")
-            else:
-                file.write(line)
-
-
-def _ensure_secret_file_permissions(config_file_path):
-    try:
-        os.chmod(config_file_path, 0o600)
-    except Exception as e:
-        logger.debug(
-            f"Failed to apply secret file permissions on {config_file_path}: {e}"
-        )
+    update_zurg_config(config_file_path, {"port": instance_port})
 
 
 def update_token(config_file_path, api_key_value):
     logger.debug(f"Updating token in {config_file_path}")
-    with open(config_file_path, "r") as file:
-        lines = file.readlines()
-    with open(config_file_path, "w") as file:
-        for line in lines:
-            if line.strip().startswith("token:"):
-                file.write(f"token: {api_key_value}\n")
-            else:
-                file.write(line)
-    _ensure_secret_file_permissions(config_file_path)
+    update_zurg_config(config_file_path, {"token": api_key_value})
 
 
 def update_creds(config_file_path, username, password):
     if username and password:
         logger.debug(f"Updating credentials in {config_file_path}")
-        with open(config_file_path, "r") as file:
-            lines = file.readlines()
-        with open(config_file_path, "w") as file:
-            for line in lines:
-                if line.strip().startswith("username:") or line.strip().startswith(
-                    "# username:"
-                ):
-                    file.write(f"username: {username}\n")
-                elif line.strip().startswith("password:") or line.strip().startswith(
-                    "# password:"
-                ):
-                    file.write(f"password: {password}\n")
-                else:
-                    file.write(line)
-        _ensure_secret_file_permissions(config_file_path)
+        update_zurg_config(
+            config_file_path, {"username": username, "password": password}
+        )
     else:
         logger.debug(f"Removing credentials in {config_file_path}")
-        with open(config_file_path, "r") as file:
-            lines = file.readlines()
-        with open(config_file_path, "w") as file:
-            for line in lines:
-                if line.strip().startswith("username:") or line.strip().startswith(
-                    "# username:"
-                ):
-                    file.write("# username: <username>\n")
-                elif line.strip().startswith("password:") or line.strip().startswith(
-                    "# password:"
-                ):
-                    file.write("# password: <password>\n")
-                else:
-                    file.write(line)
-        _ensure_secret_file_permissions(config_file_path)
+        update_zurg_config(config_file_path, remove=("username", "password"))
 
 
 def get_port_from_config(config_file_path):
     try:
-        with open(config_file_path, "r") as file:
-            for line in file:
-                if line.strip().startswith("port:"):
-                    port = line.split(":")[1].strip()
-                    return port
+        return read_zurg_port(config_file_path)
     except Exception as e:
         logger.error(f"Error reading port from config file: {e}")
     return "9999"
@@ -11053,6 +11488,9 @@ def rclone_setup():
                 logger.debug(f"Skipping disabled Rclone instance: {instance_name}")
                 return True, None
 
+            if suppress_rclone((CONFIG_MANAGER.get("infinidysk") or {}), instance):
+                return True, None
+
             process_name = instance.get("process_name")
             from utils.dependencies import get_api_state
 
@@ -11074,6 +11512,19 @@ def rclone_setup():
             config_dir = instance["config_dir"]
             mount_name = instance["mount_name"]
             mount_dir = instance["mount_dir"]
+            native = CONFIG_MANAGER.get("infinidysk") or {}
+            if infinidysk_v2_runtime.is_v2(native):
+                safe, error = validate_selected_owners(
+                    native, (CONFIG_MANAGER.get("rclone") or {}).get("instances", {})
+                )
+                if not safe:
+                    return False, error
+                if instance.get("key_type", "").lower() == "infinidysk":
+                    safe, error = validate_native_mount_target(
+                        os.path.join(mount_dir, mount_name)
+                    )
+                    if not safe:
+                        return False, error
             os.makedirs(config_dir, exist_ok=True)
             logger.info(f"Setting up Rclone instance: {instance_name}")
 
@@ -11222,6 +11673,27 @@ def rclone_setup():
                         f"user = {username}",
                         f"pass = {obscured_password}",
                     ]
+                elif key_type == "infinidysk" and infinidysk_v2_runtime.is_v2(
+                    (CONFIG_MANAGER.get("infinidysk") or {})
+                ):
+                    native_config = CONFIG_MANAGER.get("infinidysk") or {}
+                    try:
+                        config_data[mount_name] = infinidysk_v2_runtime.rclone_remote(
+                            native_config,
+                            config_data.get(mount_name),
+                            obscure_password,
+                            (CONFIG_MANAGER.get("data_root") or "/data"),
+                        )
+                    except (OSError, ValueError):
+                        return (
+                            False,
+                            "Cannot configure native WebDAV rclone credentials; retain the existing remote or set WEBDAV_PASSWORD",
+                        )
+                    instance["wait_for_url"] = [
+                        {
+                            "url": f"http://127.0.0.1:{int(native_config.get('frontend_port') or 3000)}/healthz"
+                        }
+                    ]
                 elif key_type == "infinidysk":
                     from utils import nzbdav_db
                     from utils.nzbdav_settings import _read_nzbdav_config_values
@@ -11314,7 +11786,18 @@ def rclone_setup():
             write_config(config_file, config_data)
             chown_single(config_file, user_id, group_id)
 
-            full_path, error = ensure_directory(mount_dir, mount_name)
+            if instance.get(
+                "key_type", ""
+            ).lower() == "infinidysk" and infinidysk_v2_runtime.is_v2(
+                (CONFIG_MANAGER.get("infinidysk") or {})
+            ):
+                full_path = os.path.join(mount_dir, mount_name)
+                safe, error = validate_native_mount_target(full_path)
+                if not safe:
+                    return False, error
+                os.makedirs(full_path, exist_ok=True)
+            else:
+                full_path, error = ensure_directory(mount_dir, mount_name)
             if error:
                 return False, f"Failed to ensure mount directory: {error}"
             if os.path.exists(full_path):
@@ -11382,6 +11865,12 @@ def rclone_setup():
                             "--use-cookies": None,
                         }
                     )
+                    if infinidysk_v2_runtime.is_v2(
+                        (CONFIG_MANAGER.get("infinidysk") or {})
+                    ):
+                        required_flags.update(
+                            {"--dir-cache-time": "20s", "--links": None}
+                        )
                 rc_port = None
                 previous_rc_port = _extract_rclone_rc_port(existing)
                 is_nzbdav = instance.get("key_type", "").lower() == "infinidysk"
@@ -11430,7 +11919,13 @@ def rclone_setup():
                     f"Final rclone command for {instance['mount_name']}: {final_cmd}"
                 )
 
-                if is_nzbdav and rc_port:
+                if (
+                    is_nzbdav
+                    and rc_port
+                    and not infinidysk_v2_runtime.is_v2(
+                        (CONFIG_MANAGER.get("infinidysk") or {})
+                    )
+                ):
                     from utils.nzbdav_settings import sync_nzbdav_rclone_rc
 
                     previous_host = (
@@ -11558,6 +12053,19 @@ def setup_environment(
 
 
 def clear_directory(directory_path, exclude_dirs=None, retries=3, delay=2):
+    try:
+        recovery_paths = archive_overlay_recovery_paths(directory_path)
+    except OSError as error:
+        return (
+            False,
+            f"Cannot inspect archive recovery state in {directory_path}: {error}",
+        )
+    if recovery_paths:
+        return (
+            False,
+            f"Cannot clear {directory_path}: archive recovery workspace exists at "
+            f"{recovery_paths[0]}; preserve and recover it before retrying.",
+        )
 
     if exclude_dirs is None:
         exclude_dirs = []
@@ -11631,14 +12139,23 @@ def clear_directory(directory_path, exclude_dirs=None, retries=3, delay=2):
             return False, f"Failed to clear directory {directory_path}: {e}"
 
 
-def copy_server_config(source, destination):
+def copy_server_config(source, destination, *, owner=None):
     try:
         if not os.path.exists(source):
             logger.debug(f"server.json not found at {source}, skipping copy.")
             return
 
         os.makedirs(os.path.dirname(destination), exist_ok=True)
-        shutil.copy2(source, destination)
+        if os.path.islink(source) or os.path.islink(destination):
+            raise ValueError("Server configuration must use regular files.")
+        with open(source, encoding="utf-8") as handle:
+            content = handle.read(2 * 1024 * 1024 + 1)
+        if len(content) > 2 * 1024 * 1024:
+            raise ValueError("Server configuration exceeds its size limit.")
+        # Validate the document before replacing a working configuration. The
+        # copied file contains the backend key and must always remain private.
+        json.loads(content)
+        atomic_write_private_text(destination, content, owner=owner)
         logger.info(f"Copied server configuration to {destination}")
     except Exception as e:
         logger.error(f"Error copying server configuration: {e}")
@@ -12177,6 +12694,83 @@ def setup_python_environment(process_handler, key, config_dir):
 
             logger.info(f"Poetry environment setup complete at {venv_path}")
 
+        cli_config = (
+            dict(CONFIG_MANAGER.get("cli_debrid") or {}) if key == "cli_debrid" else {}
+        )
+        cli_config["config_dir"] = config_dir
+        if (
+            key == "cli_debrid"
+            and cli_default_launch_is_managed(cli_config)
+            and cli_source_supports_builtin(cli_config, installed=True)
+        ):
+            # Clyde's upstream requirements still pin Supervisor 4.2.5, which
+            # imports removed pkg_resources on modern setuptools. Repair only
+            # this application's environment, never DUMB's controller venv.
+            success, error = _run_setup_process(
+                "clyde_supervisor_setup",
+                [
+                    python_executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--upgrade",
+                    "supervisor==4.3.0",
+                ],
+                env=base_env,
+            )
+            if not success:
+                return False, f"Clyde process supervisor setup failed: {error}"
+            # Match the image's existing CVE-2026-41066 workaround rather than
+            # downgrading back to lxml 5 on a source update. Only the audited
+            # NyaaPy 0.7 cap is widened, followed by the normal pip check.
+            success, error = _run_setup_process(
+                "clyde_dependency_repair",
+                [
+                    python_executable,
+                    str(Path(__file__).with_name("clyde_dependencies.py")),
+                ],
+                env=base_env,
+            )
+            if not success:
+                return False, f"Clyde dependency compatibility repair failed: {error}"
+            success, error = _run_setup_process(
+                "clyde_lxml_setup",
+                [
+                    python_executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--upgrade",
+                    "--no-deps",
+                    "lxml>=6.1.0,<7.0.0",
+                ],
+                env=base_env,
+            )
+            if not success:
+                return False, f"Clyde lxml dependency setup failed: {error}"
+            engine_root = Path(config_dir) / "engine"
+            if (engine_root / "go.mod").is_file():
+                engine_bin = Path(config_dir) / "bin" / "clid-engine"
+                engine_bin.parent.mkdir(parents=True, exist_ok=True)
+                build_env = {**base_env, "CGO_ENABLED": "1"}
+                success, error = _run_setup_process(
+                    "clyde_engine_build",
+                    [
+                        "go",
+                        "-C",
+                        str(engine_root),
+                        "build",
+                        "-trimpath",
+                        "-ldflags=-s -w",
+                        "-o",
+                        str(engine_bin),
+                        "./cmd/clid-engine",
+                    ],
+                    env=build_env,
+                )
+                if not success:
+                    return False, f"Clyde built-in mount engine build failed: {error}"
+
         success, error = _run_setup_process(
             "python_dependency_check",
             [python_executable, "-m", "pip", "check"],
@@ -12284,92 +12878,296 @@ def _dotnet_sdk_major(dotnet_cmd, env):
 def _ensure_local_dotnet_sdk(
     config_dir, env, required_major, force_reinstall: bool = False
 ):
-    install_root = os.path.join(config_dir, ".dotnet-sdk")
-    script_path = os.path.join(install_root, "dotnet-install.sh")
-    dotnet_cmd = os.path.join(install_root, "dotnet")
-
-    if force_reinstall and os.path.isdir(install_root):
-        logger.warning(
-            "Resetting the managed local .NET SDK at %s before retry.", install_root
+    install_root = Path(config_dir, ".dotnet-sdk")
+    with _get_install_lock(f"dotnet-sdk:{install_root.resolve()}"):
+        return _provision_local_dotnet_sdk(
+            config_dir, env, required_major, force_reinstall
         )
-        with os.scandir(install_root) as entries:
-            for entry in entries:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        shutil.rmtree(entry.path)
-                    else:
-                        os.unlink(entry.path)
-                except OSError as e:
-                    return False, f"Failed resetting local .NET SDK: {e}", None
 
-    os.makedirs(install_root, exist_ok=True)
-    chown_single(install_root, user_id, group_id)
-    env["DOTNET_ROOT"] = install_root
-    env["PATH"] = f"{install_root}:{env.get('PATH', '')}"
-    env["DUMB_DOTNET_BIN"] = dotnet_cmd
 
-    existing_major = (
-        _dotnet_sdk_major(dotnet_cmd, env) if os.path.isfile(dotnet_cmd) else None
+def _run_dotnet_bootstrap(command, env, timeout):
+    """Bound a bootstrap command and terminate its descendants on failure."""
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
     )
-    if existing_major is not None and existing_major >= required_major:
-        return True, None, dotnet_cmd
-
     try:
-        response = requests.get("https://dot.net/v1/dotnet-install.sh", timeout=30)
+        stdout, stderr = process.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+        raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def _dotnet_sdk_release_archive(script_path, env, required_major):
+    """Resolve a signed installer's selected SDK to Microsoft's SHA-512 metadata."""
+    command = [
+        "/bin/bash",
+        str(script_path),
+        "--channel",
+        f"{required_major}.0",
+        "--dry-run",
+        "--no-path",
+    ]
+    process = _run_dotnet_bootstrap(command, env=env, timeout=180)
+    if process.returncode != 0:
+        process = _run_dotnet_bootstrap(
+            command + ["--quality", "preview"], env=env, timeout=180
+        )
+    if process.returncode != 0:
+        error = (process.stderr or "").strip().splitlines()[-1:] or [""]
+        raise ValueError(f"SDK {required_major} resolution failed: {' '.join(error)}")
+
+    urls = re.findall(
+        r"^dotnet-install: URL #\d+ - [^:]+: (https://\S+)$",
+        process.stdout or "",
+        re.MULTILINE,
+    )
+    if not urls:
+        raise ArtifactVerificationError("Installer did not resolve an SDK archive.")
+    selected_url = urls[0]
+    parsed_url = urllib.parse.urlsplit(selected_url)
+    archive_name = Path(parsed_url.path).name
+    version_match = re.fullmatch(
+        r"dotnet-sdk-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)-(linux(?:-musl)?-[A-Za-z0-9]+)\.tar\.gz",
+        archive_name,
+    )
+    if (
+        parsed_url.hostname
+        not in {"builds.dotnet.microsoft.com", "download.visualstudio.microsoft.com"}
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+        or parsed_url.port not in {None, 443}
+        or parsed_url.query
+        or parsed_url.fragment
+        or version_match is None
+        or int(version_match.group(1).split(".")[0]) != required_major
+    ):
+        raise ArtifactVerificationError(
+            "Installer resolved an unsupported SDK archive."
+        )
+
+    sdk_version = version_match.group(1)
+    response = requests.get(
+        "https://builds.dotnet.microsoft.com/dotnet/release-metadata/"
+        f"{required_major}.0/releases.json",
+        timeout=30,
+    )
+    response.raise_for_status()
+    metadata = response.json()
+    hashes = set()
+    for release in metadata.get("releases", []):
+        sdks = [release.get("sdk", {})] + release.get("sdks", [])
+        for sdk in sdks:
+            if sdk.get("version") != sdk_version:
+                continue
+            for archive in sdk.get("files", []):
+                if archive.get("url") == selected_url:
+                    hashes.add(str(archive.get("hash") or "").lower())
+    if len(hashes) != 1 or not re.fullmatch(r"[0-9a-f]{128}", next(iter(hashes), "")):
+        raise ArtifactVerificationError(
+            "Selected SDK archive has no unambiguous published SHA-512 checksum."
+        )
+    return selected_url, sdk_version, hashes.pop()
+
+
+def _download_verified_dotnet_sdk(url, archive_path, expected_sha512):
+    """Hash the complete SDK before any extraction or executable probe."""
+    response = requests.get(url, stream=True, timeout=(15, 300))
+    try:
         response.raise_for_status()
-        with open(script_path, "w", encoding="utf-8") as f:
-            f.write(response.text)
-        os.chmod(script_path, 0o755)
-        chown_single(script_path, user_id, group_id)
+        digest = hashlib.sha512()
+        downloaded = 0
+        limit = downloader._archive_limits()["download_bytes"]
+        with archive_path.open("wb") as archive:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                downloaded += len(chunk)
+                if downloaded > limit:
+                    raise ArtifactVerificationError(
+                        "SDK exceeds the download size limit."
+                    )
+                digest.update(chunk)
+                archive.write(chunk)
+        if digest.hexdigest() != expected_sha512:
+            raise ArtifactVerificationError(
+                "SDK archive failed its published SHA-512 verification."
+            )
+    finally:
+        response.close()
+
+
+def _provision_local_dotnet_sdk(config_dir, env, required_major, force_reinstall):
+    install_root = Path(config_dir, ".dotnet-sdk")
+    dotnet_cmd = str(install_root / "dotnet")
+    selected_env = dict(env)
+    selected_env["DOTNET_ROOT"] = str(install_root)
+    selected_env["PATH"] = f"{install_root}:{env.get('PATH', '')}"
+    selected_env["DUMB_DOTNET_BIN"] = dotnet_cmd
+    if not force_reinstall and install_root.joinpath("dotnet").is_file():
+        existing_major = _dotnet_sdk_major(dotnet_cmd, selected_env)
+        if existing_major is not None and existing_major >= required_major:
+            env.update(selected_env)
+            return True, None, dotnet_cmd
+
+    trust_root = stage_name = None
+    config_fd = stage_fd = candidate_fd = None
+    retain_backup = False
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        if install_root.is_symlink() or (
+            install_root.exists() and not install_root.is_dir()
+        ):
+            raise ValueError("Managed SDK installation is not a real directory.")
+        tmp_stat = os.stat("/tmp", follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(tmp_stat.st_mode)
+            or tmp_stat.st_uid != 0
+            or (tmp_stat.st_mode & 0o022 and not tmp_stat.st_mode & stat.S_ISVTX)
+        ):
+            raise ArtifactVerificationError("No protected /tmp verification directory.")
+        # Extraction resolves real paths, so this stage must have a parent that
+        # a managed service cannot rename or substitute.
+        trust_root = Path(tempfile.mkdtemp(prefix="dumb-dotnet-verify-", dir="/tmp"))
+        bootstrap_env = {
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": str(trust_root),
+            "DOTNET_CLI_HOME": str(trust_root / "cli"),
+            "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+            "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
+            "LANG": "C.UTF-8",
+        }
+        for name in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"):
+            if name in env:
+                bootstrap_env[name] = env[name]
+        script_path = trust_root / "dotnet-install.sh"
+        signature_path = trust_root / "dotnet-install.sig"
+        for name, destination in (
+            ("dotnet-install.sh", script_path),
+            ("dotnet-install.sig", signature_path),
+        ):
+            response = requests.get(f"https://dot.net/v1/{name}", timeout=30)
+            try:
+                response.raise_for_status()
+                destination.write_bytes(response.content)
+            finally:
+                response.close()
+        verify_publisher_signature(script_path, signature_path, "dotnet")
+        sdk_url, sdk_version, sdk_sha512 = _dotnet_sdk_release_archive(
+            script_path, bootstrap_env, required_major
+        )
+        archive_path = trust_root / "sdk.tar.gz"
+        _download_verified_dotnet_sdk(sdk_url, archive_path, sdk_sha512)
+        verified_root = trust_root / "candidate"
+        verified_root.mkdir()
+        with archive_path.open("rb") as archive:
+            downloader._extract_tarfile(archive, str(verified_root))
+        candidate_env = dict(bootstrap_env)
+        candidate_env["DOTNET_ROOT"] = str(verified_root)
+        candidate_cmd = str(verified_root / "dotnet")
+        process = _run_dotnet_bootstrap(
+            [candidate_cmd, "--version"], env=candidate_env, timeout=30
+        )
+        if process.returncode != 0 or (process.stdout or "").strip() != sdk_version:
+            raise ArtifactVerificationError(
+                "Verified SDK archive does not expose its selected SDK version."
+            )
+
+        config_fd = os.open(os.path.realpath(config_dir), directory_flags)
+        config_path = Path(f"/proc/{os.getpid()}/fd/{config_fd}")
+        stage_name = Path(
+            tempfile.mkdtemp(prefix=".dumb-dotnet-sdk-", dir=str(config_path))
+        )
+        stage_fd = os.open(stage_name, directory_flags)
+        stage_stat = os.fstat(stage_fd)
+        if stage_stat.st_uid != os.geteuid() or stage_stat.st_mode & 0o077:
+            raise ArtifactVerificationError("SDK activation directory is not private.")
+        stage_root = Path(f"/proc/{os.getpid()}/fd/{stage_fd}")
+        # copytree preserves these supplied FD paths; it does not resolve them
+        # back through the mutable service directory.
+        candidate_root = stage_root / "candidate"
+        shutil.copytree(verified_root, candidate_root, symlinks=True)
+        candidate_fd = os.open(candidate_root, directory_flags)
+        os.chmod(candidate_root, 0o755)
+        success, error = chown_recursive(str(candidate_root), user_id, group_id)
+        if not success:
+            raise OSError(error)
+        try:
+            previous_stat = os.stat(
+                ".dotnet-sdk", dir_fd=config_fd, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            previous_stat = None
+        if previous_stat is not None and not stat.S_ISDIR(previous_stat.st_mode):
+            raise ValueError("Managed SDK installation changed to an unsafe entry.")
+        if previous_stat is not None:
+            os.replace(
+                ".dotnet-sdk", "previous", src_dir_fd=config_fd, dst_dir_fd=stage_fd
+            )
+        try:
+            os.replace(
+                "candidate", ".dotnet-sdk", src_dir_fd=stage_fd, dst_dir_fd=config_fd
+            )
+        except OSError as activation_error:
+            try:
+                if previous_stat is not None:
+                    os.replace(
+                        "previous",
+                        ".dotnet-sdk",
+                        src_dir_fd=stage_fd,
+                        dst_dir_fd=config_fd,
+                    )
+            except OSError as rollback_error:
+                retain_backup = previous_stat is not None
+                raise OSError(
+                    f"SDK activation failed ({activation_error}); restore failed "
+                    f"({rollback_error}). Previous SDK retained at "
+                    f"{Path(config_dir) / stage_name.name / 'previous'}."
+                ) from rollback_error
+            raise
+        env.update(selected_env)
+        return True, None, dotnet_cmd
     except Exception as e:
         return (
             False,
-            f"Failed downloading dotnet-install.sh for SDK {required_major}: {e}",
+            f"Failed provisioning verified .NET SDK {required_major}: {e}",
             None,
         )
-
-    install_cmd = [
-        "/bin/bash",
-        script_path,
-        "--channel",
-        f"{required_major}.0",
-        "--install-dir",
-        install_root,
-        "--no-path",
-    ]
-    process = subprocess.run(
-        install_cmd,
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    if process.returncode != 0:
-        preview_cmd = install_cmd + ["--quality", "preview"]
-        process = subprocess.run(
-            preview_cmd,
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-    if process.returncode != 0:
-        stderr_tail = (process.stderr or "").strip().splitlines()[-1:] or [""]
-        return (
-            False,
-            f"Failed installing .NET SDK {required_major} locally: {' '.join(stderr_tail).strip()}",
-            None,
-        )
-
-    installed_major = _dotnet_sdk_major(dotnet_cmd, env)
-    if installed_major is None or installed_major < required_major:
-        return (
-            False,
-            f"Installed local dotnet does not satisfy required SDK {required_major}.",
-            None,
-        )
-
-    return True, None, dotnet_cmd
+    finally:
+        if trust_root is not None:
+            shutil.rmtree(trust_root, ignore_errors=True)
+        if stage_fd is not None and not retain_backup:
+            with os.scandir(stage_fd) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        shutil.rmtree(entry.name, dir_fd=stage_fd, ignore_errors=True)
+                    else:
+                        os.unlink(entry.name, dir_fd=stage_fd)
+            pinned_stat = os.fstat(stage_fd)
+            with os.scandir(config_fd) as entries:
+                for entry in entries:
+                    if entry.inode() != pinned_stat.st_ino:
+                        continue
+                    try:
+                        named_stat = entry.stat(follow_symlinks=False)
+                        if (named_stat.st_dev, named_stat.st_ino) == (
+                            pinned_stat.st_dev,
+                            pinned_stat.st_ino,
+                        ):
+                            os.rmdir(entry.name, dir_fd=config_fd)
+                            break
+                    except FileNotFoundError:
+                        continue
+        for descriptor in (candidate_fd, stage_fd, config_fd):
+            if descriptor is not None:
+                os.close(descriptor)
 
 
 def setup_dotnet_environment(
@@ -12705,18 +13503,11 @@ def setup_bun_environment(process_handler, config_dir):
         env.setdefault("npm_config_fund", "false")
         env.setdefault("npm_config_audit", "false")
 
-        if not os.path.isfile(bun_bin):
-            logger.info("Installing Bun runtime to %s", bun_install)
-            process_handler.start_process(
-                "bun_install_runtime",
-                config_dir,
-                ["bash", "-lc", "curl -fsSL https://bun.sh/install | bash"],
-                env=env,
-            )
-            process_handler.wait("bun_install_runtime")
-            if process_handler.returncode != 0:
-                return False, f"Error installing Bun: {process_handler.stderr}"
-            chown_recursive(bun_install, user_id, group_id)
+        success, error = ensure_bun_runtime(
+            process_handler, config_dir, env, user_id, group_id
+        )
+        if not success:
+            return False, error
 
         _prepare_shared_build_cache(bun_runtime_cache)
         bun_install_command = [bun_bin, "install"]

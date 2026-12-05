@@ -192,6 +192,37 @@ class VersionsHelperTests(unittest.TestCase):
         self.assertFalse(update_needed)
         self.assertIn("ahead", info["message"])
 
+    def test_frontend_stable_updates_require_a_newer_version(self):
+        cases = (
+            ("v1.92.0", "v1.91.0", False),
+            ("1.92.0-dev.6", "v1.91.0", False),
+            ("v1.92.0+dev.abcdef12", "1.92.0", False),
+            ("v1.92.0", "1.92.0", False),
+            ("1.92.0-dev.6", "v1.92.0", True),
+            ("v1.92.0", "v1.93.0", True),
+            ("v1.9.0", "v1.10.0", True),
+            ("v2.0.0-dev.1", "v1.99.0", False),
+            ("dev-abcdef12", "v1.91.0", True),
+        )
+        for current, latest, expected in cases:
+            with self.subTest(current=current, latest=latest):
+                versions = Versions()
+                versions.version_check = lambda *args, **kwargs: (current, None)
+                versions.downloader.get_latest_release = lambda *args, **kwargs: (
+                    latest,
+                    None,
+                )
+                versions.downloader.count_releases_behind = lambda *args, **kwargs: (
+                    1,
+                    None,
+                )
+                needed, info = versions.compare_versions(
+                    "DUMB Frontend", "I-am-PUID-0", "dmbdb", None, "dumb_frontend"
+                )
+                self.assertEqual(expected, needed, info)
+                if not expected:
+                    self.assertEqual(0, info["releases_behind"])
+
     def test_is_latest_release_gt_uses_cache_after_first_lookup(self):
         versions = Versions()
 
@@ -274,6 +305,7 @@ class VersionsHelperTests(unittest.TestCase):
             "rc-cf468605",
             None,
         )
+        versions.downloader.branch_response = FakeResponse(200, {"status": "ahead"})
 
         update_needed, info = versions.compare_versions(
             "InfiniDysk",
@@ -286,6 +318,53 @@ class VersionsHelperTests(unittest.TestCase):
 
         self.assertFalse(update_needed)
         self.assertEqual("rc", info["latest_version"])
+        self.assertTrue(versions.downloader.last_url.endswith("...v1"))
+
+    def test_official_prerelease_check_skips_rc_outside_v1(self):
+        versions = Versions()
+        latest_calls = []
+
+        def latest(*args, **kwargs):
+            latest_calls.append(kwargs)
+            return "v1.8.0-rc.1", None
+
+        versions.downloader.get_latest_release = latest
+        versions.downloader.branch_response = FakeResponse(200, {"status": "diverged"})
+        versions.version_check = lambda *args, **kwargs: ("v1.7.1-abcdef12", None)
+
+        versions.compare_versions(
+            "InfiniDysk",
+            "infinidysk",
+            "infinidysk",
+            None,
+            "infinidysk",
+            prerelease=True,
+        )
+
+        self.assertEqual([{"nightly": False, "prerelease": True}], latest_calls)
+
+    def test_official_prerelease_check_reports_failed_rc_lookup(self):
+        versions = Versions()
+        latest_calls = []
+        versions.downloader.get_latest_release = lambda *args, **kwargs: (
+            latest_calls.append(kwargs) or ("v1.8.0-rc.1", None)
+        )
+        versions.downloader.branch_response = FakeResponse(502, {})
+        versions.version_check = lambda *args, **kwargs: ("rc-abcdef12", None)
+
+        update_needed, info = versions.compare_versions(
+            "InfiniDysk",
+            "infinidysk",
+            "infinidysk",
+            None,
+            "infinidysk",
+            prerelease=True,
+        )
+
+        self.assertFalse(update_needed)
+        self.assertIn("rc check failed", info)
+        self.assertIn("502", info)
+        self.assertEqual([], latest_calls)
 
     def test_nzbdav_stable_marker_compares_by_commit_but_displays_release(self):
         versions = Versions()

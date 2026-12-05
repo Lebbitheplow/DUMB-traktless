@@ -1,8 +1,10 @@
 import builtins
+import ast
 import io
 import os
 import signal
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -201,6 +203,56 @@ class PostgresStartupSafetyTests(unittest.TestCase):
         self.assertFalse(success)
         self.assertEqual(error, "PostgreSQL initdb failed: initdb failed")
 
+    def test_pgadmin_runtime_config_is_private_owned_and_quotes_literal_uri(self):
+        with tempfile.TemporaryDirectory() as directory:
+            install = os.path.join(directory, "runtime")
+            os.mkdir(install)
+            target = os.path.join(directory, "config_local.py")
+            uri = "postgresql://user:p'ass\\word@127.0.0.1/pgadmin"
+            with (
+                patch.object(postgres_utils.glob, "glob", return_value=[install]),
+                patch.object(postgres_utils, "user_id", os.geteuid()),
+                patch.object(postgres_utils, "group_id", os.getegid()),
+            ):
+                actual = postgres_utils.create_pgadmin_config(
+                    directory, uri, target, "0.0.0.0", 5050
+                )
+            self.assertEqual(target, actual)
+            with open(target) as handle:
+                parsed = ast.parse(handle.read())
+            fields = {
+                statement.targets[0].id: ast.literal_eval(statement.value)
+                for statement in parsed.body
+            }
+            self.assertEqual(uri, fields["CONFIG_DATABASE_URI"])
+            self.assertEqual(0o600, os.stat(target).st_mode & 0o777)
+            self.assertEqual(os.geteuid(), os.stat(target).st_uid)
+            self.assertEqual(
+                target, os.readlink(os.path.join(install, "config_local.py"))
+            )
+
+    def test_pgadmin_start_stops_when_runtime_config_creation_failed(self):
+        process_handler = SimpleNamespace(start_process=Mock())
+        with patch.object(
+            postgres_utils,
+            "create_pgadmin_config",
+            return_value=(False, "Configuration unavailable."),
+        ):
+            success, error = start_pgadmin(
+                process_handler,
+                "/tmp/pgadmin",
+                "/tmp/config_local.py",
+                "postgresql://example.invalid/pgadmin",
+                "operator@example.com",
+                "test-password",
+                "pgAdmin4",
+                5050,
+                "0.0.0.0",
+            )
+        self.assertFalse(success)
+        self.assertEqual("Configuration unavailable.", error)
+        process_handler.start_process.assert_not_called()
+
     def test_pgadmin_start_propagates_immediate_process_failure(self):
         process_handler = SimpleNamespace(
             start_process=Mock(return_value=(False, "pgAdmin failed to stay running."))
@@ -213,6 +265,11 @@ class PostgresStartupSafetyTests(unittest.TestCase):
                 return_value="/tmp/config_local.py",
             ),
             patch.object(postgres_utils.config, "set"),
+            patch.object(
+                postgres_utils,
+                "pgadmin_launch_command",
+                return_value=["/reserved/python3", "/reserved/pgAdmin4.py"],
+            ),
             patch.dict(os.environ, {}, clear=False),
         ):
             success, error = start_pgadmin(
@@ -229,6 +286,110 @@ class PostgresStartupSafetyTests(unittest.TestCase):
 
         self.assertFalse(success)
         self.assertEqual(error, "pgAdmin failed to stay running.")
+
+    def test_pgadmin_registration_failure_keeps_prepared_web_service(self):
+        handler = SimpleNamespace(
+            process_names={"PostgreSQL": Mock()},
+            setup_tracker=set(),
+            setup_tracker_lock=threading.Lock(),
+        )
+        settings = {
+            "pgadmin": {
+                "process_name": "pgAdmin4",
+                "config_dir": "/example/pgadmin",
+                "config_file": "/example/pgadmin/config_local.py",
+                "setup_email": "operator@example.com",
+                "setup_password": "example-password",
+                "port": 5050,
+                "default_server": "127.0.0.1",
+            },
+            "postgres": {
+                "process_name": "PostgreSQL",
+                "host": "127.0.0.1",
+                "port": 5432,
+                "user": "example_user",
+                "password": "example-password",
+            },
+        }
+        for registration in [
+            (False, "Private import diagnostic"),
+            (True, None),
+            RuntimeError("Private import diagnostic"),
+        ]:
+            registration_succeeded = (
+                not isinstance(registration, Exception) and registration[0]
+            )
+            with self.subTest(registration_succeeded=registration_succeeded):
+                handler.setup_tracker.clear()
+                with (
+                    patch.object(postgres_utils, "config", settings),
+                    patch.object(
+                        postgres_utils,
+                        "initialize_pgadmin_config_directory",
+                        return_value=(True, None),
+                    ),
+                    patch.object(
+                        postgres_utils, "start_pgadmin", return_value=(True, None)
+                    ) as start,
+                    patch.object(
+                        postgres_utils,
+                        "add_pgadmin_server_to_db",
+                        **(
+                            {"side_effect": registration}
+                            if isinstance(registration, Exception)
+                            else {"return_value": registration}
+                        ),
+                    ),
+                    patch.object(
+                        postgres_utils, "start_pgagent", return_value=(True, None)
+                    ) as pgagent,
+                    patch.object(postgres_utils, "logger") as logger,
+                ):
+                    success, error = postgres_utils.pgadmin_setup(handler)
+                self.assertTrue(success)
+                self.assertIsNone(error)
+                self.assertIn("pgAdmin4", handler.setup_tracker)
+                start.assert_called_once()
+                pgagent.assert_called_once()
+                if not registration_succeeded:
+                    logger.warning.assert_called_once()
+                    self.assertNotIn(
+                        "Private import diagnostic", str(logger.warning.call_args)
+                    )
+
+    def test_pgadmin_failed_web_start_still_blocks_setup(self):
+        handler = SimpleNamespace(
+            process_names={"PostgreSQL": Mock()},
+            setup_tracker=set(),
+            setup_tracker_lock=threading.Lock(),
+        )
+        settings = {
+            "pgadmin": {
+                "process_name": "pgAdmin4",
+                "setup_email": "operator@example.com",
+                "setup_password": "example-password",
+            },
+            "postgres": {"process_name": "PostgreSQL"},
+        }
+        with (
+            patch.object(postgres_utils, "config", settings),
+            patch.object(
+                postgres_utils,
+                "initialize_pgadmin_config_directory",
+                return_value=(True, None),
+            ),
+            patch.object(
+                postgres_utils,
+                "start_pgadmin",
+                return_value=(False, "Web service could not start."),
+            ),
+            patch.object(postgres_utils, "add_pgadmin_server_to_db") as register,
+        ):
+            success, error = postgres_utils.pgadmin_setup(handler)
+        self.assertFalse(success)
+        self.assertEqual("Web service could not start.", error)
+        self.assertNotIn("pgAdmin4", handler.setup_tracker)
+        register.assert_not_called()
 
 
 if __name__ == "__main__":

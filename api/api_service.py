@@ -1,4 +1,8 @@
+import asyncio
+
 from fastapi import FastAPI
+from fastapi.concurrency import run_in_threadpool
+from anyio import CancelScope
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from scalar_fastapi import get_scalar_api_reference
@@ -19,6 +23,10 @@ from utils.dependencies import (
     get_media_protection_manager,
 )
 from api.routers.process import process_router
+from api.routers.infinidysk_v2 import infinidysk_v2_router
+from api.routers.backup_storage import backup_storage_router
+from api.routers.installation_backup import installation_backup_router
+from api.routers.setup import setup_router, shutdown_setup_coordinator
 from api.routers.config import config_router
 from api.routers.health import health_router
 from api.routers.logs import logs_router
@@ -36,11 +44,14 @@ from api.routers.rclone_optimizer import rclone_optimizer_router
 from api.routers.media_protection import media_protection_router
 from utils.config_loader import CONFIG_MANAGER
 from utils.project_metadata import get_project_version
+from utils.runtime_paths import pyproject_file
 import threading
 
 _DEFAULT_ALLOWED_ORIGINS = ["http://localhost", "http://localhost:8000"]
 _UNSAFE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _MIGRATION_OWNED_API_PREFIXES = (
+    "/process/installation-backups/",
+    "/process/infinidysk-v2/",
     "/process/infinidysk-migration/",
     "/process/postgres-migration/",
     "/process/arr-postgres-migration/",
@@ -66,6 +77,14 @@ def _requires_namespace_mutation_reservation(method: str, path: str) -> bool:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     yield
+    shutdown_setup_coordinator()
+    from utils.installation_backup import get_installation_backup_manager
+
+    get_installation_backup_manager(CONFIG_MANAGER).shutdown()
+    from utils.dependencies import recovery_only_dependencies
+
+    if recovery_only_dependencies():
+        return
     media_protection_manager = get_media_protection_manager()
     media_protection_manager.shutdown()
     rclone_optimizer_manager = get_rclone_optimizer_manager()
@@ -80,8 +99,8 @@ async def lifespan(app: FastAPI):
     logger.info("WebSocket manager shutdown complete.")
 
 
-def get_version_from_pyproject(path="pyproject.toml") -> str:
-    return get_project_version(path)
+def get_version_from_pyproject(path=None) -> str:
+    return get_project_version(path or pyproject_file())
 
 
 def _normalize_cors_origins(origins):
@@ -134,6 +153,10 @@ def create_app() -> FastAPI:
         get_media_protection_manager
     )
 
+    # A disconnected request must not abandon an acquired migration fence while
+    # its cleanup is queued behind other worker-pool work.
+    admission_cleanups: set[asyncio.Task] = set()
+
     @app.middleware("http")
     async def namespace_mutation_admission(request, call_next):
         """Serialize unsafe API work with full InfiniDysk namespace jobs.
@@ -144,6 +167,49 @@ def create_app() -> FastAPI:
         namespace admission bidirectionally atomic with every API mutation.
         """
 
+        from utils.installation_backup import installation_backup_blocker
+
+        held = await run_in_threadpool(installation_backup_blocker)
+        safe_reads = {
+            "/process",
+            "/process/",
+            "/process/capabilities",
+            "/process/processes",
+            "/process/startup-status",
+            "/openapi.json",
+            "/scalar",
+        }
+        if (
+            held
+            and request.method.upper() in {"GET", "HEAD"}
+            and not (
+                request.url.path in safe_reads
+                or request.url.path.startswith("/process/installation-backups/")
+                or request.url.path == "/process/backup-storage"
+                or request.url.path.startswith("/auth")
+            )
+        ):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": "An installation backup, restore or recovery is controlling persistence. Use Backup and restore for status."
+                },
+            )
+        if (
+            request.method.upper() in _UNSAFE_HTTP_METHODS
+            and not request.url.path.startswith("/process/installation-backups/")
+            and request.url.path not in {"/auth/login", "/auth/refresh", "/auth/logout"}
+            and not (
+                request.method.upper() == "POST" and request.url.path == "/auth/verify"
+            )
+            and await run_in_threadpool(installation_backup_blocker)
+        ):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": "An installation backup, restore or recovery is controlling persistence. Use Backup and restore for status."
+                },
+            )
         if not _requires_namespace_mutation_reservation(
             request.method, request.url.path
         ):
@@ -156,23 +222,59 @@ def create_app() -> FastAPI:
             reserve_infinidysk_external_mutation,
         )
 
-        reservation = None
-        try:
-            reservation = reserve_infinidysk_external_mutation(
+        reservation_state = {"closed": False, "token": None}
+        reservation_lock = threading.Lock()
+
+        def reserve_request():
+            token = reserve_infinidysk_external_mutation(
                 f"API {request.method} {request.url.path}"
             )
-        except InfiniDyskMigrationAdmissionError:
-            return JSONResponse(
-                status_code=409,
-                content={"detail": ACTIVE_NAMESPACE_MIGRATION_BLOCKER},
-            )
+            with reservation_lock:
+                if not reservation_state["closed"]:
+                    reservation_state["token"] = token
+                    return
+            # A direct task cancellation can abandon a worker despite AnyIO's
+            # shield. The worker then owns cleanup of its late reservation.
+            release_infinidysk_external_mutation(token)
+
         try:
+            try:
+                # Admission can wait for another controller thread. Keep that
+                # wait off the event loop and preserve token ownership on cancel.
+                with CancelScope(shield=True):
+                    await run_in_threadpool(reserve_request)
+            except InfiniDyskMigrationAdmissionError:
+                return JSONResponse(
+                    status_code=409,
+                    content={"detail": ACTIVE_NAMESPACE_MIGRATION_BLOCKER},
+                )
             return await call_next(request)
         finally:
-            release_infinidysk_external_mutation(reservation)
+            with reservation_lock:
+                reservation_state["closed"] = True
+                reservation = reservation_state["token"]
+                reservation_state["token"] = None
+            if reservation is not None:
+                cleanup = asyncio.create_task(
+                    run_in_threadpool(release_infinidysk_external_mutation, reservation)
+                )
+                admission_cleanups.add(cleanup)
+                cleanup.add_done_callback(admission_cleanups.discard)
+                with CancelScope(shield=True):
+                    await asyncio.shield(cleanup)
 
     app.include_router(auth_router, prefix="/auth", tags=["Authentication"])
     app.include_router(process_router, prefix="/process", tags=["Process Management"])
+    app.include_router(infinidysk_v2_router, prefix="/process", tags=["InfiniDysk 2.x"])
+    app.include_router(
+        backup_storage_router, prefix="/process", tags=["Backup storage"]
+    )
+    app.include_router(
+        installation_backup_router, prefix="/process", tags=["Installation backups"]
+    )
+    app.include_router(
+        setup_router, prefix="/process/setup", tags=["Arrangement Setup"]
+    )
     app.include_router(
         rclone_optimizer_router,
         prefix="/process",

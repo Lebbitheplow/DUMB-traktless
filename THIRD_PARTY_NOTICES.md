@@ -31,6 +31,77 @@ components and transitive dependencies.
 
 ---
 
+## Tini
+
+- Project: <https://github.com/krallin/tini>
+- License: MIT
+- Upstream license: <https://github.com/krallin/tini/blob/master/LICENSE>
+- Note: DUMB uses the distribution package as its container init process. The
+  packaged license notice is retained at `/usr/share/doc/tini/copyright`.
+
+---
+
+## Intel GPU OpenCL runtime packages
+
+- Projects:
+  <https://github.com/intel/compute-runtime>,
+  <https://github.com/intel/intel-graphics-compiler>,
+  <https://github.com/intel/gmmlib>
+- Upstream licenses: MIT, with additional third-party notices supplied by each
+  package and its compiler dependencies.
+- Note: AMD64 images install Ubuntu's current and legacy Intel GPU OpenCL
+  runtimes. Package-specific copyright and license material remains under
+  `/usr/share/doc/intel-opencl-icd*/copyright`,
+  `/usr/share/doc/libigc*/copyright`, `/usr/share/doc/libigdfcl*/copyright`
+  and `/usr/share/doc/libigdgmm12/copyright`.
+
+The distribution's generic ICD loader is
+[ocl-icd](https://github.com/OCL-dev/ocl-icd), licensed under BSD-2-Clause,
+with Apache-2.0 Khronos headers. Its authoritative notice is retained at
+`/usr/share/doc/ocl-icd-libopencl1/copyright`. The diagnostic
+[`clinfo`](https://github.com/Oblomov/clinfo) is covered by its distribution
+copyright file at `/usr/share/doc/clinfo/copyright`.
+
+These packages do not install a host GPU kernel driver or change the licenses
+of the media servers that use them.
+
+---
+
+## Traefik
+
+- Project: <https://github.com/traefik/traefik>
+- License: MIT
+- Upstream license: <https://github.com/traefik/traefik/blob/v3.6.6/LICENSE.md>
+- Note: DUMB redistributes the Traefik executable. The full upstream notice
+  from the default v3.6.6 release is reproduced below and is included in
+  the image through this file.
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2016-2020 Containous SAS; 2020-2025 Traefik Labs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+---
+
 ## dmbdb
 
 - Project: <https://github.com/nicocapalbo/dmbdb>
@@ -206,7 +277,7 @@ supply files in the DUMB image did not publish a license or notice file on their
 default branch:
 
 - Zilean: <https://github.com/iPromKnight/zilean>
-- cli_debrid: <https://github.com/godver3/cli_debrid>
+- Clyde (formerly cli_debrid): <https://github.com/godver3/clyde>
 - zurg-testing configuration and script files:
   <https://github.com/debridmediamanager/zurg-testing>
 
@@ -216,3 +287,17 @@ maintainers should retain written permission from the applicable copyright
 holders or request that upstream publish an appropriate license. Once a license
 is published or permission terms are documented, add the applicable notice to
 this file.
+
+---
+
+## Installation archive Zstandard compression
+
+- Python package: <https://github.com/rogdham/backports.zstd>, pinned in the
+  Poetry lockfile for Python versions before 3.14.
+- License: Python Software Foundation License 2.0; package license material is
+  retained in its installed .dist-info/licenses/ directory.
+- The published wheels include libzstd: <https://github.com/facebook/zstd>.
+  Its BSD license and bundled dependency notices remain with the wheel.
+- Python 3.14 and newer use the runtime's standard compression.zstd module
+  when its native extension is available. DUMB does not advertise compression
+  support when the codec is absent.

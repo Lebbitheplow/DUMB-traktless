@@ -1,3 +1,5 @@
+import ast
+import io
 import json
 import os
 import subprocess
@@ -5,12 +7,119 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, mock_open, patch
 
 from utils import nzbdav_settings, setup
 
 
 class InfiniDyskSetupTests(unittest.TestCase):
+    def test_configure_persists_completed_credentials_and_reuses_them_after_reload(
+        self,
+    ):
+        # Execute the real ConfigManager without constructing its live singleton.
+        source = Path(setup.__file__).with_name("config_loader.py")
+        tree = ast.parse(source.read_text())
+        tree.body = [
+            node
+            for node in tree.body
+            if not (
+                isinstance(node, ast.Assign)
+                and any(
+                    isinstance(target, ast.Name) and target.id == "CONFIG_MANAGER"
+                    for target in node.targets
+                )
+            )
+        ]
+        namespace = {"__file__": str(source)}
+        exec(compile(tree, str(source), "exec"), namespace)  # noqa: S102
+        manager_class = namespace["ConfigManager"]
+
+        for initial_key in (
+            None,
+            "configured-fixture-key",
+            "  configured-fixture-key  ",
+        ):
+            with (
+                self.subTest(initial_key=initial_key),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                path = Path(tmp, "config.json")
+                config = {
+                    "process_name": "InfiniDysk",
+                    "config_dir": tmp,
+                    "webdav_password": "",
+                    "env": {"EXTRA_SETTING": "{backend_port}"},
+                    "backend_port": 8080,
+                }
+                if initial_key is not None:
+                    config["env"]["FRONTEND_BACKEND_API_KEY"] = initial_key
+                path.write_text(json.dumps({"infinidysk": config}))
+                handler = Mock()
+                handler.setup_tracker = {"InfiniDysk"}
+                handler.setup_tracker_lock = threading.Lock()
+                saved_snapshots = []
+                for cycle in range(2):
+                    manager = manager_class.__new__(manager_class)
+                    manager.file_path = str(path)
+                    manager.schema = {}
+                    manager._legacy_infinidysk_identity = False
+                    manager.config = json.loads(path.read_text())
+                    original_save = manager.save_config
+
+                    def save(process_name):
+                        saved_snapshots.append(json.loads(json.dumps(manager.config)))
+                        original_save(process_name)
+
+                    with (
+                        patch.object(setup, "CONFIG_MANAGER", manager),
+                        patch.object(manager, "save_config", side_effect=save),
+                        patch.object(setup, "setup_nzbdav", return_value=(True, None)),
+                        patch.object(
+                            setup,
+                            "_validate_infinidysk_postgres_source",
+                            return_value=(True, None),
+                        ),
+                        patch.object(
+                            setup.secrets,
+                            "token_hex",
+                            return_value="generated-fixture-key",
+                        ) as generate_key,
+                        patch.object(
+                            setup.secrets,
+                            "token_urlsafe",
+                            return_value="generated-webdav-fixture",
+                        ) as generate_password,
+                    ):
+                        success, error = setup._setup_project_inner(
+                            handler,
+                            "InfiniDysk",
+                            install_phase=False,
+                            configure_phase=True,
+                        )
+                    self.assertTrue(success, error)
+                    self.assertEqual(
+                        generate_key.call_count, int(cycle == 0 and initial_key is None)
+                    )
+                    self.assertEqual(generate_password.call_count, int(cycle == 0))
+                    persisted = json.loads(path.read_text())["infinidysk"]
+                    expected_key = (
+                        initial_key.strip() if initial_key else "generated-fixture-key"
+                    )
+                    self.assertEqual(
+                        persisted["env"]["FRONTEND_BACKEND_API_KEY"], expected_key
+                    )
+                    self.assertEqual(
+                        persisted["webdav_password"], "generated-webdav-fixture"
+                    )
+                    self.assertEqual(
+                        persisted["env"]["WEBDAV_PASSWORD"], "generated-webdav-fixture"
+                    )
+                    self.assertEqual(persisted["env"]["EXTRA_SETTING"], "8080")
+                self.assertEqual(len(saved_snapshots), 1)
+                self.assertIn(
+                    "FRONTEND_BACKEND_API_KEY", saved_snapshots[0]["infinidysk"]["env"]
+                )
+
     def test_postgres_install_only_refuses_a_ready_v11_runtime(self):
         config = {
             "process_name": "InfiniDysk",
@@ -167,10 +276,12 @@ class InfiniDyskSetupTests(unittest.TestCase):
     def test_guarded_migration_defers_live_arr_calls_but_persists_provider_config(
         self,
     ):
+        directory = tempfile.TemporaryDirectory(prefix="infinidysk-config-")
+        self.addCleanup(directory.cleanup)
         config_manager = Mock()
         config_manager.get.return_value = {
             "process_name": "InfiniDysk",
-            "config_dir": "/infinidysk",
+            "config_dir": directory.name,
             "backend_port": 8080,
             "env": {},
         }
@@ -226,6 +337,8 @@ class InfiniDyskSetupTests(unittest.TestCase):
             ("rclone.mount-dir", "/mnt/debrid/infinidysk"),
             [item.args for item in setter.call_args_list],
         )
+        updates = dict(item.args for item in setter.call_args_list)
+        self._assert_registration_owned(directory.name, updates["arr.instances"])
 
     def test_config_patch_refuses_external_sync_during_active_migration(self):
         with (
@@ -375,9 +488,11 @@ class InfiniDyskSetupTests(unittest.TestCase):
         admitted.assert_called_once_with()
 
     def test_postgres_config_patch_uses_api_without_opening_main_sqlite(self):
+        directory = tempfile.TemporaryDirectory(prefix="infinidysk-config-")
+        self.addCleanup(directory.cleanup)
         config = {
             "process_name": "InfiniDysk",
-            "config_dir": "/infinidysk",
+            "config_dir": directory.name,
             "backend_port": 8080,
             "postgres_enabled": True,
             "env": {
@@ -451,6 +566,23 @@ class InfiniDyskSetupTests(unittest.TestCase):
         updates = dict(api_request.call_args_list[1].args[2])
         self.assertEqual(updates["rclone.mount-dir"], "/mnt/debrid/infinidysk")
         self.assertEqual(updates["api.categories"], "movies,music,tv,whisparr")
+        self._assert_registration_owned(directory.name, updates["arr.instances"])
+
+    def _assert_registration_owned(self, config_dir, instances_json):
+        ledger = Path(config_dir, ".dumb-arr-links.json")
+        registration = json.loads(instances_json)["RadarrInstances"][0]
+        records = json.loads(ledger.read_text())
+        self.assertEqual(
+            records["radarr"][registration["Host"].lower()]["fingerprint"],
+            nzbdav_settings.fingerprint(
+                {
+                    key: registration.get(key)
+                    for key in ("Host", "ApiKey", "Category", "Instance")
+                }
+            ),
+        )
+        self.assertEqual(ledger.stat().st_uid, os.geteuid())
+        self.assertEqual(ledger.stat().st_mode & 0o777, 0o600)
 
     @staticmethod
     def _write_nzbdav_source(root: Path) -> None:
@@ -868,6 +1000,9 @@ class InfiniDyskSetupTests(unittest.TestCase):
                 "get_ref_commit_sha",
                 return_value=("a" * 40, None),
             ) as resolve_ref,
+            patch.object(
+                setup, "infinidysk_commit_on_v1", return_value=(True, None)
+            ) as on_v1,
             patch.object(setup.downloader, "get_latest_release") as latest,
         ):
             resolved, error = setup._resolve_nzbdav_release_selector(
@@ -877,7 +1012,487 @@ class InfiniDyskSetupTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual("rc", resolved)
         resolve_ref.assert_called_once_with("infinidysk", "infinidysk", "rc")
+        on_v1.assert_called_once_with("a" * 40, setup.downloader)
         latest.assert_not_called()
+
+    def test_official_selector_rejects_2x_tag_and_off_v1_named_ref(self):
+        config = {"repo_owner": "infinidysk", "repo_name": "infinidysk"}
+        with patch.object(setup.downloader, "get_ref_commit_sha") as resolve_ref:
+            resolved, error = setup._resolve_nzbdav_release_selector(config, "v2.0.0")
+
+        self.assertIsNone(resolved)
+        self.assertIn("1.x only", error)
+        resolve_ref.assert_not_called()
+
+        with (
+            patch.object(
+                setup.downloader,
+                "get_ref_commit_sha",
+                return_value=("a" * 40, None),
+            ),
+            patch(
+                "utils.infinidysk_release_line.infinidysk_commit_on_v1",
+                return_value=(False, "not part of the v1 branch"),
+            ),
+        ):
+            resolved, error = setup._resolve_nzbdav_release_selector(config, "dev")
+
+        self.assertIsNone(resolved)
+        self.assertIn("not part of the v1 branch", error)
+
+    def test_official_prerelease_falls_back_when_rc_is_off_v1(self):
+        config = {"repo_owner": "infinidysk", "repo_name": "infinidysk"}
+        with (
+            patch.object(
+                setup.downloader,
+                "get_ref_commit_sha",
+                return_value=("a" * 40, None),
+            ),
+            patch.object(
+                setup,
+                "infinidysk_commit_on_v1",
+                return_value=(False, "not part of the v1 branch"),
+            ),
+            patch.object(
+                setup.downloader,
+                "get_latest_release",
+                return_value=("v1.4.0-rc.2", None),
+            ) as latest,
+        ):
+            resolved, error = setup._resolve_nzbdav_release_selector(
+                config, "prerelease"
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual("v1.4.0-rc.2", resolved)
+        latest.assert_called_once_with("infinidysk", "infinidysk", prerelease=True)
+
+    def test_official_prerelease_reports_failed_rc_lookup(self):
+        config = {"repo_owner": "infinidysk", "repo_name": "infinidysk"}
+        with (
+            patch.object(
+                setup.downloader,
+                "get_ref_commit_sha",
+                return_value=("a" * 40, None),
+            ),
+            patch.object(
+                setup,
+                "infinidysk_commit_on_v1",
+                return_value=(None, "GitHub ancestry lookup failed with status 502"),
+            ),
+            patch.object(setup.downloader, "get_latest_release") as latest,
+        ):
+            resolved, error = setup._resolve_nzbdav_release_selector(
+                config, "prerelease"
+            )
+
+        self.assertIsNone(resolved)
+        self.assertIn("502", error)
+        latest.assert_not_called()
+
+    def test_installed_pinned_commit_skips_the_source_check_only_when_verified(
+        self,
+    ):
+        commit_sha = "c" * 40
+        real_open = open
+        cases = (
+            # verified, check result, started, checked, record written
+            (True, (False, "not 1.x"), True, False, False),
+            (False, (False, "not 1.x"), False, True, False),
+            (False, (True, None), True, True, True),
+        )
+        for verified, check_result, started, checked, recorded in cases:
+            written = {}
+
+            def capture_open(path, mode="r", *args, **kwargs):
+                if str(path).startswith("/config/") and "w" in mode:
+                    buffer = io.StringIO()
+                    buffer.close = lambda: written.update(json.loads(buffer.getvalue()))
+                    return buffer
+                return real_open(path, mode, *args, **kwargs)
+
+            with (
+                self.subTest(verified=verified, check_result=check_result),
+                tempfile.TemporaryDirectory() as temp_dir,
+            ):
+                Path(temp_dir, "app").mkdir()
+                Path(temp_dir, "app", "backend.dll").write_text("", encoding="utf-8")
+                Path(temp_dir, "version.txt").write_text(
+                    f"commit-{commit_sha[:12]}", encoding="utf-8"
+                )
+                Path(temp_dir, setup._NZBDAV_INSTALL_STATE).write_text(
+                    "{}", encoding="utf-8"
+                )
+                state = {
+                    "repo_owner": "infinidysk",
+                    "repo_name": "infinidysk",
+                    "source_kind": "commit",
+                    "source_ref": commit_sha,
+                    "commit_sha": commit_sha,
+                }
+                if verified:
+                    state["infinidysk_v1_verified"] = True
+                Path(temp_dir, ".dumb_branch_state.json").write_text(
+                    json.dumps(state), encoding="utf-8"
+                )
+                config = {
+                    "process_name": "InfiniDysk",
+                    "config_dir": temp_dir,
+                    "commit_sha": commit_sha,
+                    "repo_owner": "infinidysk",
+                    "repo_name": "infinidysk",
+                }
+                with (
+                    patch.object(
+                        setup,
+                        "_validate_infinidysk_postgres_source",
+                        return_value=(True, None),
+                    ),
+                    patch.object(
+                        setup, "_nzbdav_source_build_is_current", return_value=True
+                    ),
+                    patch.object(
+                        setup,
+                        "validate_infinidysk_source",
+                        return_value=check_result,
+                    ) as source_check,
+                    patch.object(
+                        setup.downloader,
+                        "get_commit",
+                        return_value=("https://example.invalid/a.zip", "source"),
+                    ),
+                    patch.object(setup.downloader, "download_and_extract") as download,
+                    patch.object(setup.os, "makedirs"),
+                    patch.object(setup, "chown_single"),
+                    patch("builtins.open", capture_open),
+                ):
+                    success, error = setup.setup_branch_version(
+                        Mock(), config, "InfiniDysk", "infinidysk"
+                    )
+
+                self.assertEqual(started, success, error)
+                self.assertEqual(checked, source_check.called)
+                self.assertEqual(
+                    recorded, written.get("infinidysk_v1_verified") is True
+                )
+                download.assert_not_called()
+
+    def test_off_v1_branch_install_is_rejected_before_source_download(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = {
+                "process_name": "InfiniDysk",
+                "config_dir": temp_dir,
+                "branch_enabled": True,
+                "branch": "main",
+                "commit_sha": "",
+                "repo_owner": "infinidysk",
+                "repo_name": "infinidysk",
+            }
+            with (
+                patch.object(
+                    setup.downloader,
+                    "get_ref_commit_sha",
+                    return_value=("a" * 40, None),
+                ),
+                patch(
+                    "utils.infinidysk_release_line.infinidysk_commit_on_v1",
+                    return_value=(False, "not part of the v1 branch"),
+                ),
+                patch.object(setup.os, "makedirs") as make_dirs,
+                patch.object(setup.downloader, "get_branch") as download_branch,
+            ):
+                success, error = setup.setup_branch_version(
+                    Mock(), config, "InfiniDysk", "infinidysk"
+                )
+
+        self.assertFalse(success)
+        self.assertIn("1.x only", error)
+        make_dirs.assert_not_called()
+        download_branch.assert_not_called()
+
+    def test_moved_named_release_is_refused_before_install_mutation(self):
+        for release in ("dev", "prerelease"):
+            with self.subTest(release=release), tempfile.TemporaryDirectory() as tmp:
+                sentinel = Path(tmp, "installed-runtime")
+                sentinel.write_text("keep", encoding="utf-8")
+                config = {
+                    "process_name": "InfiniDysk",
+                    "config_dir": tmp,
+                    "repo_owner": "infinidysk",
+                    "repo_name": "infinidysk",
+                    "release_version": release,
+                    "clear_on_update": True,
+                }
+                with (
+                    patch.object(
+                        setup.downloader,
+                        "get_ref_commit_sha",
+                        side_effect=[("a" * 40, None), ("b" * 40, None)],
+                    ),
+                    patch(
+                        "utils.infinidysk_release_line.infinidysk_commit_on_v1",
+                        side_effect=lambda sha, _downloader: (
+                            (True, None) if sha == "a" * 40 else (False, "off v1")
+                        ),
+                    ),
+                    patch.object(
+                        setup, "infinidysk_commit_on_v1", return_value=(True, None)
+                    ),
+                    patch.object(setup, "_install_nzbdav_prebuilt_release") as prebuilt,
+                    patch.object(setup, "clear_directory") as clear,
+                    patch.object(setup, "_prepare_nzbdav_source_tree") as prepare,
+                    patch.object(
+                        setup.downloader, "download_release_version"
+                    ) as download,
+                ):
+                    success, error = setup.setup_release_version(
+                        Mock(), config, "InfiniDysk", "infinidysk"
+                    )
+
+                self.assertFalse(success)
+                self.assertIn("off v1", error)
+                prebuilt.assert_not_called()
+                clear.assert_not_called()
+                prepare.assert_not_called()
+                download.assert_not_called()
+                self.assertEqual("keep", sentinel.read_text(encoding="utf-8"))
+
+    def test_prebuilt_rechecks_moved_named_ref_before_staging(self):
+        config = {"repo_owner": "infinidysk", "repo_name": "infinidysk"}
+        release_info = {
+            "assets": [
+                {
+                    "name": "infinidysk-dev-linux-x64.tar.gz",
+                    "digest": f"sha256:{'c' * 64}",
+                    "browser_download_url": "https://example.test/dev.tar.gz",
+                }
+            ],
+        }
+        with (
+            patch.object(setup.platform, "machine", return_value="x86_64"),
+            patch.object(
+                setup.downloader,
+                "get_ref_commit_sha",
+                side_effect=[("a" * 40, None), ("b" * 40, None)],
+            ),
+            patch(
+                "utils.infinidysk_release_line.infinidysk_commit_on_v1",
+                side_effect=[(True, None), (False, "off v1")],
+            ),
+            patch.object(
+                setup.downloader,
+                "fetch_github_release_info",
+                return_value=(release_info, None),
+            ),
+            patch.object(setup.os, "makedirs") as make_dirs,
+            patch.object(setup.downloader, "download_and_extract") as download,
+        ):
+            result, error = setup._install_nzbdav_prebuilt_release(
+                config, "InfiniDysk", "dev", "/tmp/infinidysk-ref-test"
+            )
+
+        self.assertIsNone(result)
+        self.assertIn("off v1", error)
+        make_dirs.assert_not_called()
+        download.assert_not_called()
+
+    def test_source_fallback_rechecks_exact_commit_before_clearing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sentinel = Path(tmp, "installed-runtime")
+            sentinel.write_text("keep", encoding="utf-8")
+            config = {
+                "process_name": "InfiniDysk",
+                "config_dir": tmp,
+                "repo_owner": "infinidysk",
+                "repo_name": "infinidysk",
+                "release_version_enabled": True,
+                "release_version": "dev",
+                "clear_on_update": True,
+                "env": {"CONFIG_PATH": tmp},
+            }
+            with (
+                patch.object(
+                    setup.CONFIG_MANAGER,
+                    "get",
+                    side_effect=lambda key, default=None: (
+                        config if key == "infinidysk" else (default or {})
+                    ),
+                ),
+                patch.object(
+                    setup,
+                    "_validate_infinidysk_postgres_source",
+                    return_value=(True, None),
+                ),
+                patch.object(
+                    setup,
+                    "_validate_infinidysk_postgres_fresh_install",
+                    return_value=(True, None),
+                ),
+                patch.object(
+                    setup, "apply_service_postgres_config", return_value=False
+                ),
+                patch.object(
+                    setup,
+                    "_nzbdav_installed_runtime_ready",
+                    return_value=(False, "missing"),
+                ),
+                patch.object(
+                    setup,
+                    "_nzbdav_prebuilt_runtime_ready",
+                    return_value=(False, "missing"),
+                ),
+                patch.object(
+                    setup,
+                    "_find_nzbdav_backend_project",
+                    return_value=(None, "missing"),
+                ),
+                patch.object(
+                    setup,
+                    "_install_nzbdav_prebuilt_release",
+                    return_value=(None, "archive unavailable"),
+                ),
+                patch.object(
+                    setup.downloader,
+                    "get_ref_commit_sha",
+                    side_effect=[("a" * 40, None), ("b" * 40, None)],
+                ),
+                patch(
+                    "utils.infinidysk_release_line.infinidysk_commit_on_v1",
+                    side_effect=[(True, None), (False, "off v1")],
+                ) as ancestry,
+                patch.object(setup, "chown_single"),
+                patch.object(setup, "_chown_recursive_if_needed"),
+                patch.object(setup, "clear_directory") as clear,
+                patch.object(setup, "_prepare_nzbdav_source_tree") as prepare,
+                patch.object(setup.downloader, "download_release_version") as download,
+            ):
+                success, error = setup.setup_nzbdav(Mock(), install_only=True)
+
+            self.assertFalse(success)
+            self.assertIn("off v1", error)
+            self.assertEqual(
+                [call("a" * 40, setup.downloader), call("b" * 40, setup.downloader)],
+                ancestry.call_args_list,
+            )
+            clear.assert_not_called()
+            prepare.assert_not_called()
+            download.assert_not_called()
+            self.assertEqual("keep", sentinel.read_text(encoding="utf-8"))
+
+    def test_official_branch_download_and_markers_use_validated_commit(self):
+        for repo_owner in ("infinidysk", "custom-fork"):
+            with (
+                self.subTest(repo_owner=repo_owner),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                config = {
+                    "process_name": "InfiniDysk",
+                    "config_dir": tmp,
+                    "repo_owner": repo_owner,
+                    "repo_name": "infinidysk",
+                    "branch_enabled": True,
+                    "branch": "v1",
+                }
+                with (
+                    patch.object(
+                        setup,
+                        "_validate_infinidysk_postgres_source",
+                        return_value=(True, None),
+                    ),
+                    patch.object(
+                        setup.downloader,
+                        "get_ref_commit_sha",
+                        return_value=("b" * 40, None),
+                    ) as resolve,
+                    patch(
+                        "utils.infinidysk_release_line.infinidysk_commit_on_v1",
+                        return_value=(True, None),
+                    ) as ancestry,
+                    patch.object(
+                        setup.downloader,
+                        "get_commit",
+                        return_value=("https://example.test/commit.zip", "commit"),
+                    ) as commit,
+                    patch.object(
+                        setup.downloader,
+                        "get_branch",
+                        return_value=("https://example.test/branch.zip", "branch"),
+                    ) as branch,
+                    patch.object(
+                        setup.downloader,
+                        "download_and_extract",
+                        return_value=(True, None),
+                    ) as download,
+                    patch.object(
+                        setup, "_prepare_nzbdav_source_tree", return_value=(True, None)
+                    ),
+                    patch.object(setup, "additional_setup", return_value=(True, None)),
+                    patch.object(setup, "_record_nzbdav_source_install") as record,
+                    patch.object(setup.versions, "version_write") as marker,
+                    patch.object(setup, "chown_single"),
+                    patch("builtins.open", mock_open()),
+                    patch.object(setup.os, "makedirs"),
+                ):
+                    success, error = setup.setup_branch_version(
+                        Mock(), config, "InfiniDysk", "infinidysk"
+                    )
+
+                self.assertTrue(success, error)
+                if repo_owner == "infinidysk":
+                    commit.assert_called_once_with(repo_owner, "infinidysk", "b" * 40)
+                    branch.assert_not_called()
+                    self.assertEqual(2, resolve.call_count)
+                    ancestry.assert_has_calls([call("b" * 40, setup.downloader)] * 2)
+                    self.assertEqual(
+                        "https://example.test/commit.zip", download.call_args.args[0]
+                    )
+                else:
+                    commit.assert_not_called()
+                    branch.assert_called_once_with(repo_owner, "infinidysk", "v1")
+                    ancestry.assert_not_called()
+                self.assertEqual("v1-bbbbbbbb", marker.call_args.kwargs["version"])
+                self.assertEqual("b" * 40, record.call_args.kwargs["source_commit"])
+
+    def test_moved_official_branch_is_refused_before_filesystem_mutation(self):
+        config = {
+            "process_name": "InfiniDysk",
+            "config_dir": "/tmp/infinidysk-ref-test",
+            "repo_owner": "infinidysk",
+            "repo_name": "infinidysk",
+            "branch_enabled": True,
+            "branch": "dev",
+            "clear_on_update": True,
+        }
+        with (
+            patch.object(
+                setup, "_validate_infinidysk_postgres_source", return_value=(True, None)
+            ),
+            patch.object(
+                setup.downloader,
+                "get_ref_commit_sha",
+                side_effect=[("a" * 40, None), ("b" * 40, None)],
+            ),
+            patch(
+                "utils.infinidysk_release_line.infinidysk_commit_on_v1",
+                side_effect=[(True, None), (False, "off v1")],
+            ),
+            patch.object(setup.os, "makedirs") as make_dirs,
+            patch.object(setup, "clear_directory") as clear,
+            patch.object(setup.downloader, "get_commit") as commit,
+            patch.object(setup.downloader, "get_branch") as branch,
+            patch.object(setup.downloader, "download_and_extract") as download,
+        ):
+            success, error = setup.setup_branch_version(
+                Mock(), config, "InfiniDysk", "infinidysk"
+            )
+
+        self.assertFalse(success)
+        self.assertIn("off v1", error)
+        make_dirs.assert_not_called()
+        clear.assert_not_called()
+        commit.assert_not_called()
+        branch.assert_not_called()
+        download.assert_not_called()
 
     def test_postgres_fixed_v11_release_is_rejected_before_filesystem_mutation(self):
         config = {
@@ -1827,6 +2442,9 @@ class InfiniDyskSetupTests(unittest.TestCase):
                 return_value=(True, None),
             ) as validate_source,
             patch.object(
+                setup, "validate_infinidysk_release", return_value=(True, None)
+            ),
+            patch.object(
                 setup.downloader,
                 "fetch_github_release_info",
                 return_value=(None, "release lookup reached"),
@@ -1865,6 +2483,9 @@ class InfiniDyskSetupTests(unittest.TestCase):
 
         with (
             patch.object(setup.platform, "machine", return_value="x86_64"),
+            patch.object(
+                setup, "validate_infinidysk_release", return_value=(True, None)
+            ),
             patch.object(
                 setup.downloader,
                 "fetch_github_release_info",
@@ -1984,6 +2605,9 @@ class InfiniDyskSetupTests(unittest.TestCase):
                     setup.downloader,
                     "get_ref_commit_sha",
                     return_value=(release_sha, None),
+                ),
+                patch.object(
+                    setup, "validate_infinidysk_release", return_value=(True, None)
                 ),
                 patch.object(
                     setup.downloader,

@@ -76,12 +76,15 @@ class HttpProbe:
     method: str = "GET"
     required_json_key: str | None = None
     required_text: str | None = None
+    healthy_text: str | None = None
 
 
 HTTP_PROBES = {
     "infinidysk": HttpProbe("InfiniDysk backend health", "/health", "backend_port"),
     "jellyfin": HttpProbe("Jellyfin health", "/health"),
-    "emby": HttpProbe("Emby application ping", "/emby/System/Ping"),
+    "emby": HttpProbe(
+        "Emby application ping", "/emby/System/Ping", healthy_text="Emby Server"
+    ),
     "plex": HttpProbe(
         "Plex identity",
         "/identity",
@@ -102,6 +105,7 @@ HTTP_PROBES = {
         "AIOStreams health", "/api/v1/health", required_json_key="success"
     ),
     "mediastorm": HttpProbe("mediastorm health", "/health"),
+    "audiobookshelf": HttpProbe("Audiobookshelf health", "/healthcheck"),
 }
 
 
@@ -300,6 +304,25 @@ class ServiceHealthMonitor:
             return self._resolve_rclone_probe(config)
 
         spec = HTTP_PROBES.get(config_key)
+        if config_key == "cli_debrid":
+            from utils.cli_debrid_runtime import cli_default_launch_is_managed
+            from utils.cli_source_capabilities import cli_source_supports_builtin
+
+            if cli_default_launch_is_managed(config) and cli_source_supports_builtin(
+                config, installed=True
+            ):
+                # The scoped supervisor can survive a failed primary app. Probe
+                # only its public local login page, never providers or content.
+                spec = HttpProbe(
+                    "Clyde application readiness", "/auth/login", required_text="<html"
+                )
+        if config_key == "infinidysk":
+            from utils.infinidysk_v2_topology import is_v2
+
+            if is_v2(config):
+                spec = HttpProbe(
+                    "InfiniDysk native health", "/healthz", "frontend_port"
+                )
         if config_key in SERVARR_KEYS:
             spec = HttpProbe("Servarr application ping", "/ping")
         if spec is None:
@@ -316,6 +339,7 @@ class ServiceHealthMonitor:
             "method": spec.method,
             "required_json_key": spec.required_json_key,
             "required_text": spec.required_text,
+            "healthy_text": spec.healthy_text,
             "auth": None,
             "cache_identity": (
                 spec.name,
@@ -468,7 +492,13 @@ class ServiceHealthMonitor:
                     f"{process_name} health endpoint returned an unexpected response",
                     {**details, "validation": validation_failure},
                 )
-            if probe.get("required_text") and status is None:
+            healthy_text = probe.get("healthy_text")
+            if status is None and (
+                probe.get("required_text")
+                or (healthy_text and text.casefold() == healthy_text.casefold())
+            ):
+                # A native identity response is not a reported health state.
+                # Match its whole body only on this probe's successful response.
                 reported = None
                 details.pop("reported_status", None)
                 final_status = "healthy"
