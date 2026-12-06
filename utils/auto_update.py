@@ -1,12 +1,28 @@
+from utils.whisparr_settings import (
+    WhisparrConfigurationError,
+    read_whisparr_version,
+    resolve_whisparr_version,
+    whisparr_release_selector,
+)
+from utils.tautulli_update import tautulli_persistent_excludes
 from utils.global_logger import logger
 from utils.logger import format_time
 from utils.versions import Versions, display_version
 from utils.download import Downloader
+from utils.infinidysk_release_line import validate_infinidysk_source
+from utils.infinidysk_release_controls import selected_release, set_release_selection
+from utils import infinidysk_v2_runtime
+from utils.backup_storage import selected_backup_destination
 from utils.setup import (
+    SERVICE_MANAGED_SOURCE_KEYS,
     setup_project,
     setup_release_version,
     setup_branch_version,
     configure_project,
+    _resolve_arr_install_dir,
+    _get_install_lock,
+    _prepare_whisparr_profile_config,
+    _audiobookshelf_launch_configuration,
 )
 from utils.plex import PlexInstaller
 from utils.arr import ArrInstaller
@@ -18,6 +34,18 @@ from utils.mediastorm_installer import (
     mediastorm_install_selector,
     mediastorm_runtime_matches_selection,
     mediastorm_target_status,
+)
+from utils.audiobookshelf_installer import (
+    AudiobookshelfInstallError,
+    audiobookshelf_install_selector,
+    audiobookshelf_runtime_ready,
+    audiobookshelf_runtime_matches_selection,
+    audiobookshelf_target_status,
+    install_audiobookshelf_runtime,
+)
+from utils.audiobookshelf_settings import (
+    AudiobookshelfConfigurationError,
+    audiobookshelf_paths,
 )
 from utils.aiostreams_installer import (
     AIOSTREAMS_OCI_REFERENCE,
@@ -32,12 +60,27 @@ from utils.install_cache import INSTALL_CACHE
 from utils.transactional_install import RuntimeRollbackSnapshot
 from utils.transactional_install import DirectoryReleaseTransaction
 from datetime import datetime
+from pathlib import Path
+import copy
 from glob import glob
 import threading, time, os, schedule, subprocess, shutil
 
 
+class ScheduledUpdateFailed(RuntimeError):
+    def __init__(self, payload):
+        super().__init__(payload.get("message"))
+        self.payload = payload
+
+
 class Update:
-    _scheduler_initialized = False
+    # Every Update instance registers with the same scheduler and runner.
+    _scheduler = schedule.Scheduler()
+    _scheduler_lock = threading.RLock()
+    _scheduled_work_lock = threading.Lock()
+    _active_scheduled_work = {}
+    _scheduled_work_limits = {"update": 1, "api": 1, "symlink_backup": 1}
+    _scheduled_report_interval = 60
+    _scheduled_long_running_seconds = 300
     _jobs = {}
     _next_check_at = {}
     _symlink_backup_jobs = {}
@@ -62,11 +105,271 @@ class Update:
         self._update_timing_lock = threading.Lock()
         self._update_timings = {}
 
-        if not Update._scheduler_initialized:
-            self.scheduler = schedule.Scheduler()
-            Update._scheduler_initialized = True
+        self.scheduler = Update._scheduler
+
+    def _cancel_scheduler_job(self, job):
+        with Update._scheduler_lock:
+            self.scheduler.cancel_job(job)
+
+    def _scheduled_work_payload(self, kind, process_name, state, record=None, **extra):
+        payload = {
+            "status": ("checking" if kind != "symlink_backup" else "running"),
+            "scheduler_state": state,
+            "scheduler_job": kind,
+            **extra,
+        }
+        if state != "running":
+            payload["status"] = state
+        if record is not None:
+            elapsed = max(0.0, time.monotonic() - record["started_monotonic"])
+            payload.update(
+                scheduler_started_at=record["started_at"],
+                scheduler_elapsed_seconds=round(elapsed, 3),
+                scheduler_long_running=elapsed
+                >= Update._scheduled_long_running_seconds,
+            )
+        if state == "deferred":
+            payload.update(retry_after_seconds=60, next_retry_at=int(time.time()) + 60)
+        if kind == "update":
+            payload["next_check_at"] = Update._next_check_at.get(process_name)
+        elif kind == "api":
+            payload["next_check_at"] = Update._api_next_check_at
         else:
-            self.scheduler = schedule.default_scheduler
+            payload["next_backup_at"] = Update._symlink_backup_next_at.get(process_name)
+        return payload
+
+    def _publish_scheduled_work_status(self, kind, process_name, payload):
+        if kind == "symlink_backup":
+            self._safe_record_symlink_backup_status(process_name, payload)
+        else:
+            # Install timing deliberately buffers terminal update statuses.
+            # A running worker must remain visible before that timing finishes.
+            self._write_update_status(process_name, payload)
+
+    def _finish_scheduled_work_status(self, kind, process_name, payload):
+        with Update._scheduled_work_lock:
+            record = Update._active_scheduled_work.get((kind, process_name))
+        state = payload.get("status")
+        state = (
+            state
+            if state in {"deferred", "error", "blocked", "disabled"}
+            else "completed"
+        )
+        metadata = self._scheduled_work_payload(kind, process_name, state, record)
+        payload = {
+            **metadata,
+            **payload,
+            "scheduler_state": state,
+            "scheduler_job": kind,
+        }
+        lock = record["status_lock"] if record is not None else threading.Lock()
+        with lock:
+            if record is not None:
+                # Serialize against heartbeat publication so the terminal result
+                # always wins even when a worker completes during a report.
+                record["reporting"] = False
+            if kind == "symlink_backup":
+                self._safe_record_symlink_backup_status(process_name, payload)
+            else:
+                self._safe_record_update_status(process_name, payload)
+        return payload
+
+    def _dispatch_scheduled_work(self, kind, process_name, callback, *args):
+        from utils.infinidysk_migration_admission import (
+            INFINIDYSK_MIGRATION_ADMISSION_LOCK,
+        )
+        from utils.installation_backup import installation_backup_blocker
+
+        # run_pending invokes this while owning the scheduler registry lock.
+        # Lifecycle callbacks can reschedule while holding migration admission;
+        # never wait here in the reverse order. Keep the due marker unchanged
+        # so the recurring job retries, honoring any cancellation/reschedule.
+        if not INFINIDYSK_MIGRATION_ADMISSION_LOCK.acquire(blocking=False):
+            return False
+        try:
+            if installation_backup_blocker():
+                return False
+            return self._dispatch_scheduled_work_admitted(
+                kind, process_name, callback, *args
+            )
+        finally:
+            INFINIDYSK_MIGRATION_ADMISSION_LOCK.release()
+
+    def _dispatch_scheduled_work_admitted(self, kind, process_name, callback, *args):
+        if self.process_handler.shutting_down:
+            return False
+        identity = (kind, process_name)
+        with Update._scheduled_work_lock:
+            if identity in Update._active_scheduled_work:
+                return False
+            running = [
+                name
+                for (active_kind, name) in Update._active_scheduled_work
+                if active_kind == kind
+            ]
+            if len(running) >= Update._scheduled_work_limits[kind]:
+                record = None
+            else:
+                record = {
+                    "owner": self,
+                    "started_at": int(time.time()),
+                    "started_monotonic": time.monotonic(),
+                    "last_report_at": time.monotonic(),
+                    "status_lock": threading.Lock(),
+                    "reporting": True,
+                }
+                Update._active_scheduled_work[identity] = record
+        if record is None:
+            payload = self._scheduled_work_payload(
+                kind,
+                process_name,
+                "deferred",
+                reason="scheduled_worker_busy",
+                message=(
+                    f"Scheduled {kind} deferred while {', '.join(running)} is running. "
+                    "Will retry on the next scheduler tick."
+                ),
+            )
+            self._publish_scheduled_work_status(kind, process_name, payload)
+            return False
+
+        def run():
+            try:
+                # A shutdown or config change after dispatch must not admit a
+                # new mutation. Due callbacks also reread live configuration.
+                if self.process_handler.shutting_down:
+                    self._finish_scheduled_work_status(
+                        kind,
+                        process_name,
+                        {
+                            "status": "deferred",
+                            "reason": "shutting_down",
+                            "message": "Scheduled work stopped before execution during shutdown.",
+                        },
+                    )
+                    return
+                callback(*args)
+                self.logger.info(
+                    "Scheduled %s worker finished for %s.", kind, process_name
+                )
+            except Exception as error:
+                self.logger.error(
+                    "Scheduled %s worker failed for %s: %s",
+                    kind,
+                    process_name,
+                    error,
+                    exc_info=True,
+                )
+                self._finish_scheduled_work_status(
+                    kind,
+                    process_name,
+                    {"status": "error", "message": str(error)},
+                )
+            finally:
+                # A watchdog never releases a slot held by a live writer.
+                with Update._scheduled_work_lock:
+                    if Update._active_scheduled_work.get(identity) is record:
+                        Update._active_scheduled_work.pop(identity)
+
+        thread = threading.Thread(
+            target=run, name=f"scheduled-{kind}-{process_name}", daemon=True
+        )
+        record["thread"] = thread
+        self._publish_scheduled_work_status(
+            kind,
+            process_name,
+            self._scheduled_work_payload(
+                kind,
+                process_name,
+                "running",
+                record,
+                message=f"Scheduled {kind} is running for {process_name}.",
+            ),
+        )
+        try:
+            thread.start()
+        except Exception as error:
+            try:
+                self._finish_scheduled_work_status(
+                    kind, process_name, {"status": "error", "message": str(error)}
+                )
+            finally:
+                with Update._scheduled_work_lock:
+                    Update._active_scheduled_work.pop(identity, None)
+            return False
+        return True
+
+    def _report_running_scheduled_work(self):
+        now = time.monotonic()
+        with Update._scheduled_work_lock:
+            reports = []
+            for (kind, process_name), record in Update._active_scheduled_work.items():
+                if now - record["last_report_at"] >= Update._scheduled_report_interval:
+                    record["last_report_at"] = now
+                    reports.append((kind, process_name, record))
+        for kind, process_name, record in reports:
+            with record["status_lock"]:
+                if not record["reporting"]:
+                    continue
+                owner = record["owner"]
+                payload = owner._scheduled_work_payload(
+                    kind,
+                    process_name,
+                    "running",
+                    record,
+                    message=(
+                        f"Scheduled {kind} is still running for {process_name}; "
+                        "the worker remains active and has not reported completion."
+                    ),
+                )
+                owner._publish_scheduled_work_status(kind, process_name, payload)
+                if payload["scheduler_long_running"]:
+                    owner.logger.warning(
+                        "Scheduled %s for %s is still running after %.1f seconds; "
+                        "no timeout or successful completion is implied.",
+                        kind,
+                        process_name,
+                        payload["scheduler_elapsed_seconds"],
+                    )
+
+    def _dispatch_scheduled_update_if_due(
+        self, process_name, config, key, instance_name
+    ):
+        due_at = Update._next_check_at.get(process_name)
+        if due_at is not None and int(time.time()) >= due_at:
+            return self._dispatch_scheduled_work(
+                "update",
+                process_name,
+                self._run_scheduled_update_if_due,
+                process_name,
+                config,
+                key,
+                instance_name,
+            )
+        return False
+
+    def _dispatch_api_update_check_if_due(self, process_name):
+        due_at = Update._api_next_check_at
+        if due_at is not None and int(time.time()) >= due_at:
+            return self._dispatch_scheduled_work(
+                "api", process_name, self._run_api_update_check_if_due, process_name
+            )
+        return False
+
+    def _dispatch_scheduled_symlink_backup_if_due(
+        self, process_name, key, instance_name
+    ):
+        due_at = Update._symlink_backup_next_at.get(process_name)
+        if due_at is not None and int(time.time()) >= due_at:
+            return self._dispatch_scheduled_work(
+                "symlink_backup",
+                process_name,
+                self._run_scheduled_symlink_backup_if_due,
+                process_name,
+                key,
+                instance_name,
+            )
+        return False
 
     def _fetch_branch_head_sha(self, repo_owner: str, repo_name: str, branch: str):
         return self.downloader.get_ref_commit_sha(repo_owner, repo_name, branch)
@@ -83,7 +386,7 @@ class Update:
         return f"{release}-{sha[:8]}", None
 
     def supports_manual_update(self, key, config):
-        if key == "aiostreams":
+        if key in {"aiostreams", "audiobookshelf"}:
             return True
         if key in {
             "plex",
@@ -112,11 +415,19 @@ class Update:
         return not any(character.isdigit() for character in release)
 
     def _get_update_block_reason(self, config, key=None):
+        if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config):
+            try:
+                selector = selected_release(config)
+            except ValueError:
+                # Status still needs to report an invalid native selection;
+                # never turn malformed controls into a moving release.
+                return "release"
+            return None if selector == "latest" else "release"
         if config.get("pinned_version"):
             return "pinned_version"
         if str(config.get("commit_sha") or "").strip():
             return "commit"
-        if config.get("branch_enabled"):
+        if config.get("branch_enabled") and key not in {"whisparr", "whisparr-v3"}:
             return "branch"
         if config.get("release_version_enabled"):
             release = str(config.get("release_version") or "").strip().lower()
@@ -144,6 +455,11 @@ class Update:
 
     @staticmethod
     def _configured_target_label(config, block_reason):
+        if infinidysk_v2_runtime.is_v2(config):
+            try:
+                return f"release {selected_release(config)}"
+            except ValueError:
+                return "invalid release selection"
         if block_reason == "commit":
             commit_sha = str(config.get("commit_sha") or "").strip().lower()
             return f"commit {commit_sha[:12]}"
@@ -465,7 +781,7 @@ class Update:
             "auto_update_start_time": self._api_update_start_time,
         }
 
-    def check_api_update(self, process_name="DUMB API"):
+    def check_api_update(self, process_name="DUMB API", *, record_status=True):
         """Check the controller image version without attempting self-installation."""
         config = self._api_update_config()
         payload = self._manual_update_check_internal(
@@ -490,7 +806,8 @@ class Update:
             "auto_update_start_time": self._api_update_start_time,
             "next_check_at": next_check_at,
         }
-        self._safe_record_update_status(process_name, payload)
+        if record_status:
+            self._safe_record_update_status(process_name, payload)
         return payload
 
     def _run_api_update_check_if_due(self, process_name):
@@ -504,22 +821,34 @@ class Update:
             )
             Update._api_next_check_at = due_at
         if now_ts < due_at:
-            return
+            return self._finish_scheduled_work_status(
+                "api",
+                process_name,
+                {
+                    "status": "scheduled",
+                    "last_run_status": "rescheduled",
+                    "message": "Scheduled work was rescheduled before execution.",
+                    "next_check_at": due_at,
+                },
+            )
         try:
-            self.check_api_update(process_name)
+            payload = self.check_api_update(process_name, record_status=False)
         except Exception as error:
+            payload = {"status": "error", "message": str(error)}
             Update._api_next_check_at = self._calculate_next_run_at(
                 self._api_update_interval_hours,
                 self._api_update_start_time,
                 now_ts + 1,
             )
             self.logger.warning("Scheduled DUMB API update check failed: %s", error)
+        payload["next_check_at"] = Update._api_next_check_at
+        return self._finish_scheduled_work_status("api", process_name, payload)
 
     def start_api_update_monitor(self, process_name="DUMB API"):
         """Always monitor DUMB API releases; installation remains operator-owned."""
         if Update._api_update_job:
             try:
-                self.scheduler.cancel_job(Update._api_update_job)
+                self._cancel_scheduler_job(Update._api_update_job)
             except Exception:
                 pass
         Update._api_next_check_at = self._calculate_next_run_at(
@@ -527,22 +856,25 @@ class Update:
             self._api_update_start_time,
             int(time.time()) + 1,
         )
-        Update._api_update_job = self.scheduler.every(1).minutes.do(
-            self._run_api_update_check_if_due,
-            process_name,
-        )
+        with Update._scheduler_lock:
+            Update._api_update_job = self.scheduler.every(1).minutes.do(
+                self._dispatch_api_update_check_if_due,
+                process_name,
+            )
         self._ensure_scheduler_running(process_name)
 
         def initial_check():
             try:
-                self.check_api_update(process_name)
+                payload = self.check_api_update(process_name, record_status=False)
             except Exception as error:
                 self.logger.warning(
                     "Initial DUMB API update check failed: %s",
                     error,
                 )
+                payload = {"status": "error", "message": str(error)}
+            self._finish_scheduled_work_status("api", process_name, payload)
 
-        threading.Thread(target=initial_check, daemon=True).start()
+        self._dispatch_scheduled_work("api", process_name, initial_check)
 
     def _manual_update_check_internal(self, process_name, config, key, instance_name):
         block_reason = self._get_update_block_reason(config, key)
@@ -556,6 +888,19 @@ class Update:
             else None
         )
 
+        if key in {"whisparr", "whisparr-v3"}:
+            return self._manual_check_whisparr(
+                process_name,
+                config,
+                key,
+                instance_name,
+                block_reason,
+                checked_at,
+                auto_update_enabled,
+                interval_hours,
+                start_time,
+                next_check_at,
+            )
         if key == "plex":
             return self._manual_check_plex(
                 process_name,
@@ -594,6 +939,17 @@ class Update:
             )
         if key == "mediastorm":
             return self._manual_check_mediastorm(
+                process_name,
+                config,
+                block_reason,
+                checked_at,
+                auto_update_enabled,
+                interval_hours,
+                start_time,
+                next_check_at,
+            )
+        if key == "audiobookshelf":
+            return self._manual_check_audiobookshelf(
                 process_name,
                 config,
                 block_reason,
@@ -766,6 +1122,100 @@ class Update:
             )
         return payload
 
+    def _manual_check_audiobookshelf(
+        self,
+        process_name,
+        config,
+        block_reason,
+        checked_at,
+        auto_update_enabled,
+        interval_hours,
+        start_time,
+        next_check_at,
+    ):
+        del process_name
+        try:
+            target = audiobookshelf_target_status(config)
+        except AudiobookshelfInstallError as error:
+            return {
+                "status": "error",
+                "reason": "source_check_failed",
+                "message": str(error),
+                "checked_at": checked_at,
+                "auto_update_enabled": auto_update_enabled,
+                "auto_update_interval": interval_hours,
+                "auto_update_start_time": start_time,
+                "next_check_at": next_check_at,
+            }
+        installed = target["installed"]
+        payload = {
+            "status": (
+                "no_update"
+                if installed
+                else ("blocked" if block_reason else "update_available")
+            ),
+            "reason": block_reason,
+            "message": (
+                "Configured Audiobookshelf source is installed"
+                if installed
+                else "Configured Audiobookshelf source is ready to install"
+            ),
+            "current_version": target["current_version"] or "unknown",
+            "available_version": target["available_version"],
+            "current_commit_sha": target.get("current_commit_sha") or "",
+            "available_commit_sha": target["commit_sha"],
+            "checked_at": checked_at,
+            "auto_update_enabled": False if block_reason else auto_update_enabled,
+            "auto_update_interval": interval_hours,
+            "auto_update_start_time": start_time,
+            "next_check_at": None if block_reason else next_check_at,
+        }
+        if block_reason:
+            payload.update(
+                configured_target_kind=block_reason,
+                configured_target_installed=installed,
+            )
+        return payload
+
+    def _update_audiobookshelf(
+        self,
+        process_name,
+        config,
+        key,
+        instance_name,
+        *,
+        force=False,
+    ):
+        try:
+            _audiobookshelf_launch_configuration(config)
+            target = audiobookshelf_target_status(config)
+            if not force and (
+                target["installed"]
+                or audiobookshelf_install_selector(config) != "latest"
+            ):
+                return False, f"No updates available for {process_name}."
+
+            def before_activate():
+                if process_name in self.process_handler.process_names:
+                    self.stop_process(process_name)
+                with self.process_handler.setup_tracker_lock:
+                    self.process_handler.setup_tracker.discard(process_name)
+
+            with _get_install_lock("audiobookshelf"):
+                result = install_audiobookshelf_runtime(
+                    config, before_activate=before_activate, force=True
+                )
+        except (AudiobookshelfInstallError, AudiobookshelfConfigurationError) as error:
+            return False, f"Failed Audiobookshelf update: {error}"
+        success, error = configure_project(self.process_handler, process_name)
+        if not success:
+            return False, f"Failed to configure updated {process_name}: {error}"
+        process, error = self.start_process(process_name, config, key, instance_name)
+        if not process:
+            return False, f"Failed to start {process_name}: {error}"
+        version = result.get("display_version", result["version"])
+        return True, f"Updated {process_name} to {version}."
+
     def _manual_check_aiostreams(
         self,
         process_name,
@@ -847,6 +1297,15 @@ class Update:
         start_time,
         next_check_at,
     ):
+        if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config):
+            return self._native_runtime_update_status(
+                process_name,
+                config,
+                checked_at=checked_at,
+                interval_hours=interval_hours,
+                start_time=start_time,
+                next_check_at=next_check_at,
+            )
         versions = Versions()
         repo_owner = config.get("repo_owner")
         repo_name = config.get("repo_name")
@@ -861,6 +1320,22 @@ class Update:
                 "auto_update_start_time": start_time,
                 "next_check_at": next_check_at,
             }
+
+        if key == "infinidysk":
+            supported, source_error = validate_infinidysk_source(
+                config, self.downloader
+            )
+            if not supported:
+                return {
+                    "status": "error",
+                    "reason": "unsupported_source",
+                    "message": source_error,
+                    "checked_at": checked_at,
+                    "auto_update_enabled": auto_update_enabled,
+                    "auto_update_interval": interval_hours,
+                    "auto_update_start_time": start_time,
+                    "next_check_at": next_check_at,
+                }
 
         commit_sha = str(config.get("commit_sha") or "").strip().lower()
         if commit_sha:
@@ -1112,6 +1587,139 @@ class Update:
                 }
             )
         return payload
+
+    def _whisparr_installer(self, config, key, instance_name):
+        resolve_whisparr_version(config)
+        whisparr_release_selector(config)
+        install_dir, _ = _resolve_arr_install_dir(
+            key, instance_name or "Default", config
+        )
+        return ArrInstaller("whisparr", install_dir=install_dir, whisparr_config=config)
+
+    @staticmethod
+    def _whisparr_current_version(config, installer):
+        command = config.get("command")
+        if isinstance(command, list) and command and isinstance(command[0], str):
+            version = read_whisparr_version(command[0])
+            if version:
+                return version
+        binary = installer._find_whisparr_binary(installer.install_dir)
+        return read_whisparr_version(binary) if binary else None
+
+    @staticmethod
+    def _whisparr_target_is_active(config, installer, version):
+        binary = installer._find_whisparr_binary(installer.install_dir)
+        command = config.get("command")
+        return bool(
+            binary
+            and read_whisparr_version(binary) == version
+            and isinstance(command, list)
+            and command
+            and isinstance(command[0], str)
+            and os.path.realpath(command[0]) == os.path.realpath(binary)
+        )
+
+    def _manual_check_whisparr(
+        self,
+        process_name,
+        config,
+        key,
+        instance_name,
+        block_reason,
+        checked_at,
+        auto_update_enabled,
+        interval_hours,
+        start_time,
+        next_check_at,
+    ):
+        payload = {
+            "checked_at": checked_at,
+            "auto_update_enabled": auto_update_enabled,
+            "auto_update_interval": interval_hours,
+            "auto_update_start_time": start_time,
+            "next_check_at": next_check_at,
+        }
+        try:
+            installer = self._whisparr_installer(config, key, instance_name)
+            target, error = installer.get_latest_version()
+            if not target:
+                raise WhisparrConfigurationError(
+                    error or "Failed to resolve Whisparr release."
+                )
+            current = self._whisparr_current_version(config, installer)
+            installed = self._whisparr_target_is_active(config, installer, target)
+        except WhisparrConfigurationError as error:
+            return {
+                **payload,
+                "status": "error",
+                "reason": "whisparr_configuration",
+                "message": str(error),
+            }
+        payload.update(
+            {
+                "status": (
+                    "no_update"
+                    if installed
+                    else ("blocked" if block_reason else "update_available")
+                ),
+                "reason": block_reason,
+                "current_version": current,
+                "available_version": target,
+            }
+        )
+        if block_reason:
+            payload.update(
+                {
+                    "configured_target_kind": block_reason,
+                    "configured_target_installed": installed,
+                }
+            )
+        return payload
+
+    def _update_whisparr(
+        self, process_name, config, key, instance_name, force=False, target_config=None
+    ):
+        try:
+            _prepare_whisparr_profile_config(config, process_name)
+            if target_config is not None and config.get("whisparr_profiles"):
+                target_config = copy.deepcopy(target_config)
+                target_config["whisparr_profiles"] = copy.deepcopy(
+                    config["whisparr_profiles"]
+                )
+            installer = self._whisparr_installer(
+                target_config if target_config is not None else config,
+                key,
+                instance_name,
+            )
+            target, error = installer.get_latest_version()
+            if not target:
+                raise WhisparrConfigurationError(
+                    error or "Failed to resolve Whisparr release."
+                )
+            if not force and self._whisparr_target_is_active(config, installer, target):
+                return False, f"No updates available for {process_name}."
+        except WhisparrConfigurationError as error:
+            return False, f"Failed Whisparr update preflight: {error}"
+
+        def before_activate():
+            if process_name in self.process_handler.process_names:
+                self.stop_process(process_name)
+            with self.process_handler.setup_tracker_lock:
+                self.process_handler.setup_tracker.discard(process_name)
+
+        with _get_install_lock("whisparr"):
+            success, error = installer.install(
+                force=True, before_activate=before_activate
+            )
+        if not success:
+            return False, f"Failed to update {process_name}: {error}"
+        success, error = configure_project(self.process_handler, process_name)
+        if not success:
+            return False, f"Failed to configure updated {process_name}: {error}"
+        process, error = self.start_process(process_name, config, key, instance_name)
+        if not process:
+            return False, f"Failed to start {process_name}: {error}"
+        return True, f"Updated {process_name} to {target}."
 
     def _manual_check_arr(
         self,
@@ -1459,6 +2067,32 @@ class Update:
             INFINIDYSK_MIGRATION_ADMISSION_LOCK,
         )
 
+        native_key, native_instance = CONFIG_MANAGER.find_key_for_process(process_name)
+        native_config = (
+            CONFIG_MANAGER.get_instance(native_instance, native_key)
+            if native_key
+            else {}
+        )
+        native_blocker = self._native_provider_update_blocker(
+            process_name, native_key, native_config
+        )
+        if native_blocker:
+            return {
+                "status": "blocked",
+                "reason": "native_provider_migration",
+                "message": native_blocker,
+            }
+
+        if native_key == "infinidysk" and infinidysk_v2_runtime.is_v2(native_config):
+            # The native updater reserves the shared lifecycle lane only for
+            # admission checks; downloads and dependency waits run outside it.
+            return self._manual_update_install_once_admitted(
+                process_name,
+                allow_override=allow_override,
+                target=target,
+                protection_override=protection_override,
+            )
+
         with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
             key, _ = CONFIG_MANAGER.find_key_for_process(process_name)
             blocker = self._infinidysk_migration_update_blocker(key)
@@ -1486,6 +2120,36 @@ class Update:
     ):
         key, instance_name = CONFIG_MANAGER.find_key_for_process(process_name)
         config = CONFIG_MANAGER.get_instance(instance_name, key) if key else None
+        native = key == "infinidysk" and infinidysk_v2_runtime.is_v2(config or {})
+        native_recovery = False
+        if native:
+            from utils.infinidysk_migration_admission import (
+                INFINIDYSK_MIGRATION_ADMISSION_LOCK,
+            )
+            from utils.infinidysk_v2_update import native_update_state
+
+            valid, error = infinidysk_v2_runtime.validate_active_v2_selection(config)
+            if not valid:
+                payload = {
+                    "status": "error",
+                    "reason": "unsupported_source",
+                    "message": error,
+                }
+                self._safe_record_update_status(process_name, payload)
+                return payload
+            with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
+                blocker = self._native_runtime_policy_blocker(allow_unlock=True)
+                if blocker:
+                    payload = {
+                        "status": "blocked",
+                        "reason": "native_migration_pending",
+                        "message": blocker,
+                    }
+                    self._safe_record_update_status(process_name, payload)
+                    return payload
+                config = CONFIG_MANAGER.get_instance(instance_name, key)
+            state = native_update_state(config, self._native_runtime_journal_root())
+            native_recovery = bool(state and state.get("recovery_required"))
         requested_target = str(target or "").strip().lower()
         block_reason = self._get_update_block_reason(config, key) if config else None
         request_is_actionable = bool(
@@ -1496,10 +2160,54 @@ class Update:
             )
             and not (requested_target == "configured" and not block_reason)
         )
+        if native_recovery:
+            request_is_actionable = True
         if not request_is_actionable:
+            if native:
+                payload = {
+                    "status": "blocked" if block_reason else "error",
+                    "reason": block_reason or "configured_target_missing",
+                    "message": (
+                        "Use Install configured release or explicitly choose latest."
+                        if block_reason
+                        else "No configured pinned native release is selected."
+                    ),
+                }
+                self._safe_record_update_status(process_name, payload)
+                return payload
             return self._manual_update_install_unprotected(
                 process_name, allow_override, target
             )
+        if key in {"whisparr", "whisparr-v3"}:
+            selected = dict(config)
+            if allow_override and requested_target != "configured":
+                selected.update(
+                    {
+                        "pinned_version": "",
+                        "commit_sha": "",
+                        "release_version_enabled": False,
+                        "release_version": "",
+                        "branch_enabled": False,
+                    }
+                )
+            if requested_target in {"prerelease", "nightly"}:
+                selected.update(
+                    {
+                        "release_version_enabled": True,
+                        "release_version": requested_target,
+                    }
+                )
+            try:
+                resolve_whisparr_version(selected)
+                whisparr_release_selector(selected)
+            except WhisparrConfigurationError as error:
+                payload = {
+                    "status": "error",
+                    "reason": "whisparr_configuration",
+                    "message": str(error),
+                }
+                self._safe_record_update_status(process_name, payload)
+                return payload
         protection = None
         manager = getattr(self, "media_protection_manager", None)
         if manager is not None:
@@ -1535,7 +2243,9 @@ class Update:
                 payload["media_protection"] = protection
             return payload
         finally:
-            if not success:
+            if not success and not (
+                key == "infinidysk" and infinidysk_v2_runtime.is_v2(config)
+            ):
                 self._recover_pending_snapshot(process_name)
             if timing_started:
                 self._finish_update_timing(process_name, payload)
@@ -1574,6 +2284,19 @@ class Update:
                     "reason": "unsupported",
                     "message": f"Manual updates are not supported for {process_name}.",
                 }
+                self._safe_record_update_status(process_name, payload)
+                return payload
+
+            if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config):
+                payload = self._update_native_runtime(
+                    process_name,
+                    config,
+                    key,
+                    instance_name,
+                    allow_override=allow_override,
+                    target=target,
+                    manual=True,
+                )
                 self._safe_record_update_status(process_name, payload)
                 return payload
 
@@ -1703,20 +2426,33 @@ class Update:
         instance_name,
         block_reason,
     ):
+        if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config):
+            payload = self._update_native_runtime(
+                process_name,
+                config,
+                key,
+                instance_name,
+                target="configured",
+                manual=True,
+            )
+            return payload.get("status") == "updated", payload.get("message")
+        if key in {"whisparr", "whisparr-v3"}:
+            return self._update_whisparr(
+                process_name, config, key, instance_name, force=True
+            )
+
+        if key == "audiobookshelf":
+            return self._update_audiobookshelf(
+                process_name, config, key, instance_name, force=True
+            )
+
         def install_selected_source():
-            # Explicit configured-target installs must not reuse setup_project's
-            # scheduled-update guard. A fixed release with auto_update enabled
-            # is deliberately skipped by normal setup, but this operator action
-            # is an explicit request to install that exact release. Candidate-
-            # first frontend/TPA installs can safely invoke the selected source
-            # installer directly. InfiniDysk also needs the selected source
-            # installer here: normal setup deliberately skips a fixed release
-            # while auto_update is enabled, which would otherwise turn this
-            # explicit operator action into a configure-only restart of the
-            # already-installed runtime.
+            # Manual fixed-release installs must bypass the scheduled-update
+            # guard and same-version skip. Dedicated service installers retain
+            # ownership of their source selection and installation layout.
             candidate_first = key in {"dumb_frontend", "traefik_proxy_admin"}
-            explicit_source = candidate_first or key == "infinidysk"
-            if explicit_source and block_reason == "release":
+            explicit_source = candidate_first or key in {"infinidysk", "tautulli"}
+            if block_reason == "release" and key not in SERVICE_MANAGED_SOURCE_KEYS:
                 success, error = setup_release_version(
                     self.process_handler, config, process_name, key
                 )
@@ -1754,6 +2490,11 @@ class Update:
                 source_identity,
                 install_candidate,
             )
+
+        if key == "infinidysk":
+            supported, error = validate_infinidysk_source(config, self.downloader)
+            if not supported:
+                return False, error
 
         if process_name in self.process_handler.process_names:
             self.stop_process(process_name)
@@ -2096,7 +2837,7 @@ class Update:
         existing_job = Update._jobs.get(process_name)
         if existing_job:
             try:
-                self.scheduler.cancel_job(existing_job)
+                self._cancel_scheduler_job(existing_job)
             except Exception:
                 pass
             Update._jobs.pop(process_name, None)
@@ -2130,14 +2871,19 @@ class Update:
         existing_job = Update._jobs.get(process_name)
         if existing_job:
             try:
-                self.scheduler.cancel_job(existing_job)
+                self._cancel_scheduler_job(existing_job)
             except Exception:
                 pass
         next_check_at = self._calculate_next_check_at(process_name, config)
         Update._next_check_at[process_name] = next_check_at
-        job = self.scheduler.every(1).minutes.do(
-            self._run_scheduled_update_if_due, process_name, config, key, instance_name
-        )
+        with Update._scheduler_lock:
+            job = self.scheduler.every(1).minutes.do(
+                self._dispatch_scheduled_update_if_due,
+                process_name,
+                config,
+                key,
+                instance_name,
+            )
         Update._jobs[process_name] = job
         self.logger.debug(
             f"Scheduled automatic update check for {process_name}, w/ key: {key}, and job ID: {id(job)}"
@@ -2169,8 +2915,15 @@ class Update:
                 return
             Update._schedule_thread_started = True
             Update._schedule_thread_count += 1
-            thread = threading.Thread(target=self._run_scheduler_loop, daemon=True)
-            thread.start()
+            thread = threading.Thread(
+                target=self._run_scheduler_loop, name="update-scheduler", daemon=True
+            )
+            try:
+                thread.start()
+            except Exception:
+                Update._schedule_thread_started = False
+                Update._schedule_thread_count -= 1
+                raise
             self.logger.debug(
                 "Scheduler loop started for %s. Active loops: %d, jobs: %d, thread: %s",
                 process_name,
@@ -2182,9 +2935,27 @@ class Update:
     def _run_scheduler_loop(self):
         try:
             while not self.process_handler.shutting_down:
-                self.scheduler.run_pending()
+                try:
+                    with Update._scheduler_lock:
+                        self.scheduler.run_pending()
+                except Exception as error:
+                    self.logger.error("Scheduler tick failed: %s", error, exc_info=True)
+                try:
+                    self._report_running_scheduled_work()
+                except Exception as error:
+                    self.logger.error(
+                        "Scheduler progress report failed: %s", error, exc_info=True
+                    )
                 time.sleep(1)
         finally:
+            with Update._scheduled_work_lock:
+                outstanding = list(Update._active_scheduled_work)
+            if outstanding:
+                self.logger.warning(
+                    "Scheduler stopped dispatching during shutdown; running workers "
+                    "retain their safety locks until they return: %s",
+                    outstanding,
+                )
             with Update._schedule_thread_lock:
                 Update._schedule_thread_started = False
                 if Update._schedule_thread_count > 0:
@@ -2245,7 +3016,7 @@ class Update:
         existing_job = Update._symlink_backup_jobs.get(process_name)
         if existing_job:
             try:
-                self.scheduler.cancel_job(existing_job)
+                self._cancel_scheduler_job(existing_job)
             except Exception:
                 pass
             Update._symlink_backup_jobs.pop(process_name, None)
@@ -2265,9 +3036,13 @@ class Update:
         retention_count = self.symlink_backup_retention_count(process_name, config)
         next_backup_at = self._calculate_next_run_at(interval_hours, start_time)
         Update._symlink_backup_next_at[process_name] = next_backup_at
-        job = self.scheduler.every(1).minutes.do(
-            self._run_scheduled_symlink_backup_if_due, process_name, key, instance_name
-        )
+        with Update._scheduler_lock:
+            job = self.scheduler.every(1).minutes.do(
+                self._dispatch_scheduled_symlink_backup_if_due,
+                process_name,
+                key,
+                instance_name,
+            )
         Update._symlink_backup_jobs[process_name] = job
         self._safe_record_symlink_backup_status(
             process_name,
@@ -2296,10 +3071,19 @@ class Update:
 
     def _run_scheduled_symlink_backup_if_due(self, process_name, key, instance_name):
         latest_config = CONFIG_MANAGER.get_instance(instance_name, key)
-        if not latest_config:
-            return
-        if not self.symlink_backup_enabled(process_name, latest_config, key):
-            return
+        if not latest_config or not self.symlink_backup_enabled(
+            process_name, latest_config, key
+        ):
+            self._cancel_symlink_backup_job(process_name)
+            return self._finish_scheduled_work_status(
+                "symlink_backup",
+                process_name,
+                {
+                    "status": "disabled",
+                    "reason": "symlink_backup_disabled",
+                    "next_backup_at": None,
+                },
+            )
 
         now_ts = int(time.time())
         due_at = Update._symlink_backup_next_at.get(process_name)
@@ -2309,7 +3093,16 @@ class Update:
             )
             Update._symlink_backup_next_at[process_name] = due_at
         if now_ts < due_at:
-            return
+            return self._finish_scheduled_work_status(
+                "symlink_backup",
+                process_name,
+                {
+                    "status": "scheduled",
+                    "last_run_status": "rescheduled",
+                    "message": "Scheduled work was rescheduled before execution.",
+                    "next_backup_at": due_at,
+                },
+            )
 
         next_due_at = self._calculate_next_symlink_backup_at(
             process_name, latest_config, now_ts + 1
@@ -2324,7 +3117,10 @@ class Update:
     ):
         if run_ts is None:
             run_ts = int(time.time())
-        from utils.symlink_repair import backup_symlink_manifest
+        from utils.symlink_repair import (
+            backup_symlink_manifest,
+            prune_symlink_backup_manifests,
+        )
 
         path_template = self.symlink_backup_path(process_name, config)
         backup_path = self._resolve_symlink_backup_path(
@@ -2341,17 +3137,33 @@ class Update:
             )
             Update._symlink_backup_next_at[process_name] = next_backup_at
 
+        backup_destination_id = selected_backup_destination(config)
         try:
-            report = backup_symlink_manifest(
-                roots=roots,
-                backup_path=backup_path,
-                include_broken=include_broken,
-            )
-            prune_report = self._prune_symlink_backup_manifests(
-                process_name=process_name,
-                path_template=path_template,
-                retention_count=retention_count,
-            )
+            backup_options = {
+                "roots": roots,
+                "backup_path": backup_path,
+                "include_broken": include_broken,
+            }
+            if backup_destination_id:
+                backup_options.update(
+                    backup_destination_id=backup_destination_id,
+                    process_name=process_name,
+                    scheduled=True,
+                )
+            report = backup_symlink_manifest(**backup_options)
+            if backup_destination_id:
+                prune_report = prune_symlink_backup_manifests(
+                    backup_destination_id,
+                    process_name,
+                    retention_count,
+                    latest_reference=report.get("backup_manifest"),
+                )
+            else:
+                prune_report = self._prune_symlink_backup_manifests(
+                    process_name=process_name,
+                    path_template=path_template,
+                    retention_count=retention_count,
+                )
             payload = {
                 "status": "completed",
                 "message": "Symlink backup completed.",
@@ -2365,22 +3177,29 @@ class Update:
                 "next_backup_at": next_backup_at,
                 "last_backup_at": run_ts,
                 "last_backup_manifest": report.get("backup_manifest"),
+                "backup_destination_id": backup_destination_id or "",
+                "sha256": report.get("sha256"),
+                "verified": report.get("verified"),
                 "scanned_symlinks": report.get("scanned_symlinks"),
                 "recorded_entries": report.get("recorded_entries"),
                 "pruned_backups": prune_report.get("pruned"),
                 "retention_errors": prune_report.get("errors"),
                 "errors": report.get("errors"),
             }
-            self._safe_record_symlink_backup_status(process_name, payload)
+            return self._finish_scheduled_work_status(
+                "symlink_backup", process_name, payload
+            )
         except Exception as e:
             self.logger.error(
                 "Scheduled symlink backup failed for %s: %s", process_name, e
             )
-            self._safe_record_symlink_backup_status(
+            return self._finish_scheduled_work_status(
+                "symlink_backup",
                 process_name,
                 {
                     "status": "error",
                     "message": str(e),
+                    "backup_destination_id": backup_destination_id or "",
                     "symlink_backup_enabled": True,
                     "symlink_backup_interval": interval_hours,
                     "symlink_backup_start_time": start_time,
@@ -2502,6 +3321,18 @@ class Update:
     def _should_run_install_phase_for_preinstalled(
         self, process_name, key, instance_name, config
     ):
+        if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config):
+            return not bool(infinidysk_v2_runtime.installed_active_v2_version(config))
+        if key == "audiobookshelf":
+            try:
+                selector = audiobookshelf_install_selector(config)
+            except AudiobookshelfInstallError:
+                return True
+            runtime = config.get("runtime_dir") or "/opt/audiobookshelf"
+            return not (
+                audiobookshelf_runtime_ready(runtime)
+                and audiobookshelf_runtime_matches_selection(runtime, selector)
+            )
         try:
             versions = Versions()
             current_version, _ = versions.version_check(
@@ -2629,12 +3460,26 @@ class Update:
     def _run_scheduled_update_if_due(self, process_name, config, key, instance_name):
         latest_config = CONFIG_MANAGER.get_instance(instance_name, key)
         if not latest_config:
-            return
+            self._cancel_auto_update_job(process_name)
+            return self._finish_scheduled_work_status(
+                "update",
+                process_name,
+                {
+                    "status": "disabled",
+                    "reason": "config_not_found",
+                    "next_check_at": None,
+                },
+            )
+        if key == "infinidysk" and infinidysk_v2_runtime.is_v2(latest_config):
+            if infinidysk_v2_runtime.validate_active_v2_selection(latest_config)[0]:
+                self._native_runtime_policy_blocker(allow_unlock=True)
+            latest_config = CONFIG_MANAGER.get_instance(instance_name, key)
         block_reason = self._get_update_block_reason(latest_config, key)
         if block_reason:
             self._cancel_auto_update_job(process_name)
             target_label = self._configured_target_label(latest_config, block_reason)
-            self._safe_record_update_status(
+            self._finish_scheduled_work_status(
+                "update",
                 process_name,
                 {
                     "status": "blocked",
@@ -2649,7 +3494,16 @@ class Update:
             )
             return
         if not latest_config.get("auto_update"):
-            return
+            self._cancel_auto_update_job(process_name)
+            return self._finish_scheduled_work_status(
+                "update",
+                process_name,
+                {
+                    "status": "disabled",
+                    "reason": "auto_update_disabled",
+                    "next_check_at": None,
+                },
+            )
 
         now_ts = int(time.time())
         due_at = Update._next_check_at.get(process_name)
@@ -2657,22 +3511,65 @@ class Update:
             due_at = self._calculate_next_check_at(process_name, latest_config, now_ts)
             Update._next_check_at[process_name] = due_at
         if now_ts < due_at:
-            return
+            return self._finish_scheduled_work_status(
+                "update",
+                process_name,
+                {
+                    "status": "scheduled",
+                    "last_run_status": "rescheduled",
+                    "message": "Scheduled work was rescheduled before execution.",
+                    "next_check_at": due_at,
+                },
+            )
 
         next_due_at = self._calculate_next_check_at(
             process_name, latest_config, now_ts + 1
         )
         Update._next_check_at[process_name] = next_due_at
-        update_status = self.scheduled_update_check(
-            process_name, latest_config, key, instance_name
-        )
-        if isinstance(update_status, dict) and update_status.get("status") == "blocked":
+        try:
+            update_status = self.scheduled_update_check(
+                process_name, latest_config, key, instance_name
+            )
+        except Exception as error:
+            # The install path already marked the operation failed and ran
+            # rollback; an exception here must not end the scheduler loop.
+            self.logger.warning(
+                "Scheduled update failed for %s: %s", process_name, error
+            )
+            # The failure payload carries the install timing fields by now.
+            payload = getattr(error, "payload", None) or {
+                "status": "error",
+                "message": str(error),
+            }
+            self._finish_scheduled_work_status(
+                "update",
+                process_name,
+                {
+                    **payload,
+                    "auto_update_enabled": True,
+                    "next_check_at": next_due_at,
+                },
+            )
+            return
+        if isinstance(update_status, dict) and update_status.get("status") in {
+            "blocked",
+            "error",
+            "deferred",
+        }:
+            if update_status.get("status") == "deferred":
+                next_due_at = now_ts + 60
+                Update._next_check_at[process_name] = next_due_at
+                update_status = {
+                    **update_status,
+                    "retry_after_seconds": 60,
+                    "next_retry_at": next_due_at,
+                }
             update_status = {
                 **update_status,
                 "auto_update_enabled": True,
                 "next_check_at": next_due_at,
             }
-            self._safe_record_update_status(process_name, update_status)
+            self._finish_scheduled_work_status("update", process_name, update_status)
             return
         schedule_status = {
             "status": "scheduled",
@@ -2686,12 +3583,600 @@ class Update:
             ),
             "next_check_at": next_due_at,
         }
+        if isinstance(update_status, dict):
+            schedule_status["last_run_status"] = update_status.get("status")
         if self.auto_update_mode(latest_config) == "check_only" and isinstance(
             update_status, dict
         ):
             schedule_status = {**update_status, **schedule_status}
             schedule_status["status"] = update_status.get("status", "scheduled")
-        self._safe_record_update_status(process_name, schedule_status)
+        return self._finish_scheduled_work_status(
+            "update", process_name, schedule_status
+        )
+
+    @staticmethod
+    def _native_runtime_journal_root():
+        return Path(CONFIG_MANAGER.file_path).parent / "updates" / "infinidysk-v2"
+
+    @staticmethod
+    def _native_runtime_managers():
+        from utils.infinidysk_v2_migration import INFINIDYSK_V2_MIGRATION_MANAGER
+        from utils.infinidysk_v2_postgres import INFINIDYSK_V2_POSTGRES_MANAGER
+
+        return INFINIDYSK_V2_MIGRATION_MANAGER, INFINIDYSK_V2_POSTGRES_MANAGER
+
+    def _native_runtime_policy_blocker(self, *, allow_unlock=False):
+        try:
+            major, postgres = self._native_runtime_managers()
+            blocker = postgres.runtime_update_blocker()
+            if blocker:
+                return blocker
+            if allow_unlock:
+                # The coordinator independently refuses active/unsettled jobs,
+                # and can finish its own pending selector intent after restart.
+                major.unlock_runtime_updates()
+            return major.runtime_update_blocker()
+        except (OSError, ValueError, TypeError):
+            return "Native migration and recovery state could not be verified; runtime updates are deferred."
+
+    def release_completed_native_migration(self):
+        """Release the migration-only selector after the controller becomes ready.
+
+        This hook changes no runtime and performs no release discovery. Existing
+        disabled/check-only update choices remain owned by the service config.
+        """
+        if getattr(self.process_handler, "startup_phase", None) != "ready":
+            return False
+        service = CONFIG_MANAGER.get_instance(None, "infinidysk") or {}
+        if (
+            not infinidysk_v2_runtime.is_v2(service)
+            or not infinidysk_v2_runtime.validate_active_v2_selection(service)[0]
+            or not infinidysk_v2_runtime.installed_active_v2_version(service)
+        ):
+            return False
+        try:
+            major, postgres = self._native_runtime_managers()
+            if postgres.runtime_update_blocker():
+                return False
+            changed = major.unlock_runtime_updates()
+            if changed:
+                current = CONFIG_MANAGER.get_instance(None, "infinidysk") or {}
+                self.reschedule_auto_update(current.get("process_name") or "InfiniDysk")
+            return bool(changed)
+        except (OSError, ValueError, TypeError):
+            self.logger.warning(
+                "Completed native migration still needs review before its release selector can be unlocked."
+            )
+            return False
+
+    @staticmethod
+    def _native_runtime_recovery_status(state=None, service=None):
+        state = state or {}
+        metadata = state.get("release_metadata") or {}
+        release = state.get("release") or (
+            metadata.get("release") if isinstance(metadata, dict) else None
+        )
+        retained = bool(
+            service
+            and release
+            and infinidysk_v2_runtime.installed_active_v2_version(service) == release
+        )
+        retry = (
+            retained
+            and state.get("launched") is True
+            and type(state.get("was_running")) is bool
+        )
+        return {
+            "status": "error",
+            "reason": "native_runtime_recovery",
+            "can_retry_update": retry,
+            "message": (
+                "The runtime update needs recovery. Retry Update to start and verify the retained replacement. Keep both runtime directories and all database backups; the previous binary will not be restarted against potentially upgraded data."
+                if retry
+                else "The runtime update needs inspection. Its exact replacement is missing, changed, or not authorized for automatic retry. Review the retained update journal and restore only its recorded replacement; do not install an older binary against potentially upgraded data. Keep all database backups."
+            ),
+        }
+
+    def _native_runtime_update_status(
+        self,
+        process_name,
+        config,
+        *,
+        checked_at=None,
+        interval_hours=None,
+        start_time=None,
+        next_check_at=None,
+    ):
+        from utils.infinidysk_v2_update import native_update_state
+
+        block_reason = self._get_update_block_reason(config, "infinidysk")
+        payload = {
+            "checked_at": int(time.time()) if checked_at is None else checked_at,
+            "auto_update_enabled": bool(config.get("auto_update")) and not block_reason,
+            "auto_update_mode": self.auto_update_mode(config),
+            "auto_update_interval": interval_hours
+            or self.auto_update_interval(process_name, config),
+            "auto_update_start_time": start_time
+            or self.auto_update_start_time(process_name, config),
+            "next_check_at": None if block_reason else next_check_at,
+        }
+        supported, error = infinidysk_v2_runtime.validate_active_v2_selection(config)
+        if not supported:
+            return {
+                **payload,
+                "status": "error",
+                "reason": "unsupported_source",
+                "message": error,
+            }
+        state = native_update_state(config, self._native_runtime_journal_root())
+        if state and state.get("recovery_required"):
+            return {**payload, **self._native_runtime_recovery_status(state, config)}
+        blocker = self._native_runtime_policy_blocker()
+        if blocker:
+            return {
+                **payload,
+                "status": "blocked",
+                "reason": "native_migration_pending",
+                "message": blocker,
+            }
+        current = infinidysk_v2_runtime.installed_active_v2_version(config)
+        if not current:
+            return {
+                **payload,
+                "status": "error",
+                "reason": "native_runtime_unverified",
+                "message": "The installed native runtime could not be verified. Complete its setup before updating.",
+            }
+        try:
+            plan = infinidysk_v2_runtime.resolve_v2_release(config)
+            order = infinidysk_v2_runtime.compare_v2_releases(plan["release"], current)
+        except (OSError, ValueError, TypeError) as error:
+            return {
+                **payload,
+                "status": "error",
+                "reason": "version_check_failed",
+                "message": str(error),
+            }
+        payload.update(current_version=current, available_version=plan["release"])
+        if order < 0:
+            return {
+                **payload,
+                "status": "error",
+                "reason": "native_downgrade_unsupported",
+                "message": "The selected release is older than the installed runtime. Native database downgrades are not supported.",
+            }
+        if block_reason:
+            payload.update(
+                configured_target_kind="release",
+                configured_target_value=selected_release(config),
+                configured_target_installed=order == 0,
+            )
+        return {
+            **payload,
+            "status": (
+                "no_update"
+                if order == 0
+                else ("blocked" if block_reason else "update_available")
+            ),
+            "reason": block_reason,
+            "message": (
+                "No updates available for native InfiniDysk."
+                if order == 0
+                else "A verified official InfiniDysk 2 release is available. Installing it retires the old migration and provider-conversion rollback actions; retained backups are kept."
+            ),
+        }
+
+    def _update_native_runtime(
+        self,
+        process_name,
+        config,
+        key="infinidysk",
+        instance_name=None,
+        *,
+        allow_override=False,
+        target=None,
+        manual=False,
+    ):
+        from utils.infinidysk_migration_admission import (
+            INFINIDYSK_NATIVE_SETTINGS_LOCK,
+        )
+
+        if not INFINIDYSK_NATIVE_SETTINGS_LOCK.acquire(blocking=False):
+            return {
+                "status": "deferred",
+                "reason": "update_in_progress",
+                "message": "InfiniDysk settings synchronization or a native runtime update is already running. Retry after it finishes.",
+            }
+        try:
+            return self._update_native_runtime_admitted(
+                process_name,
+                config,
+                key,
+                instance_name,
+                allow_override=allow_override,
+                target=target,
+                manual=manual,
+            )
+        finally:
+            INFINIDYSK_NATIVE_SETTINGS_LOCK.release()
+
+    def _update_native_runtime_admitted(
+        self,
+        process_name,
+        config,
+        key="infinidysk",
+        instance_name=None,
+        *,
+        allow_override=False,
+        target=None,
+        manual=False,
+    ):
+        from utils.infinidysk_migration_admission import (
+            INFINIDYSK_MIGRATION_ADMISSION_LOCK,
+            reserve_infinidysk_external_mutation,
+            release_infinidysk_external_mutation,
+        )
+        from utils.infinidysk_v2_update import (
+            NativeUpdateError,
+            NativeUpdatePreflightError,
+            NativeUpdateRecoveryRequired,
+            native_update_state,
+            perform_native_update,
+            resume_native_update,
+            validate_native_update_launch,
+        )
+
+        token = None
+        requested = str(target or "").strip().lower()
+        if requested not in {"", "configured", "latest"}:
+            return {
+                "status": "error",
+                "reason": "unsupported_source",
+                "message": "Choose the configured official v2 release or latest.",
+            }
+        with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
+            config = CONFIG_MANAGER.get_instance(instance_name, key)
+            if not config or not infinidysk_v2_runtime.is_v2(config):
+                return {
+                    "status": "error",
+                    "reason": "config_changed",
+                    "message": "Native configuration changed before the update.",
+                }
+            # Release checks and media protection can outlive a settings edit.
+            # Honor the live policy before selector unlock or runtime mutation.
+            if not manual:
+                if not config.get("auto_update"):
+                    return {
+                        "status": "disabled",
+                        "reason": "auto_update_disabled",
+                        "message": "Automatic native runtime updates are disabled.",
+                    }
+                if self.auto_update_mode(config) == "check_only":
+                    return {
+                        "status": "no_update",
+                        "reason": "check_only",
+                        "message": "Native update checks are enabled without automatic installation.",
+                    }
+            valid, error = infinidysk_v2_runtime.validate_active_v2_selection(config)
+            if not valid:
+                return {
+                    "status": "error",
+                    "reason": "unsupported_source",
+                    "message": error,
+                }
+            blocker = self._native_runtime_policy_blocker(allow_unlock=True)
+            if blocker:
+                return {
+                    "status": "blocked",
+                    "reason": "native_migration_pending",
+                    "message": blocker,
+                }
+            config = CONFIG_MANAGER.get_instance(instance_name, key)
+            original = copy.deepcopy(config)
+            state = native_update_state(original, self._native_runtime_journal_root())
+            recovering = bool(state and state.get("recovery_required"))
+            if recovering and (
+                not manual
+                or not state.get("launched")
+                or type(state.get("was_running")) is not bool
+            ):
+                return self._native_runtime_recovery_status(state, original)
+            selected = copy.deepcopy(original)
+            if recovering:
+                set_release_selection(selected, state["target_selector"])
+            elif allow_override and requested != "configured":
+                set_release_selection(selected, "latest")
+            block_reason = self._get_update_block_reason(original, key)
+            if (
+                not recovering
+                and block_reason
+                and not allow_override
+                and requested != "configured"
+            ):
+                return {
+                    "status": "blocked",
+                    "reason": block_reason,
+                    "message": "Use Install configured release or explicitly choose latest.",
+                }
+            valid, error = infinidysk_v2_runtime.validate_active_v2_selection(selected)
+            if not valid:
+                return {
+                    "status": "error",
+                    "reason": "unsupported_source",
+                    "message": error,
+                }
+            blocker = self._infinidysk_migration_update_blocker(key)
+            if blocker:
+                return {
+                    "status": "blocked",
+                    "reason": "native_migration_pending",
+                    "message": blocker,
+                }
+            token = reserve_infinidysk_external_mutation(
+                f"native runtime update: {process_name}"
+            )
+        was_running = (
+            state["was_running"]
+            if recovering
+            else process_name in self.process_handler.process_names
+        )
+        stopped = recovering
+        stop_attempted = False
+
+        def verify_admission():
+            with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
+                if CONFIG_MANAGER.get_instance(instance_name, key) != original:
+                    raise ValueError(
+                        "Native configuration changed during the update; retained files were not reused."
+                    )
+                blocker = (
+                    self._native_runtime_policy_blocker()
+                    or self._infinidysk_migration_update_blocker(key)
+                )
+                if blocker:
+                    raise ValueError(blocker)
+                if (
+                    not stopped
+                    and (process_name in self.process_handler.process_names)
+                    != was_running
+                ):
+                    raise ValueError(
+                        "The native running state changed during release preparation."
+                    )
+
+        def stop_current():
+            nonlocal stopped, stop_attempted
+            stop_attempted = True
+            if process_name in self.process_handler.process_names:
+                result = self.process_handler.stop_process(
+                    process_name, disable_restart=True
+                )
+                if result is False or (isinstance(result, tuple) and not result[0]):
+                    raise ValueError("The native service could not be stopped safely.")
+            if process_name in self.process_handler.process_names:
+                raise ValueError("The native service still has registered writers.")
+            stopped = True
+            if was_running:
+                self._mark_update_downtime_started(process_name)
+
+        def prepare_launch():
+            success, error = infinidysk_v2_runtime.configure_v2_runtime(
+                self.process_handler, process_name, copy.deepcopy(selected)
+            )
+            if not success:
+                raise ValueError(error or "Native launch preparation failed.")
+
+        def start_candidate():
+            if was_running:
+                result = self.process_handler.start_prepared_process(process_name)
+                process = result[0] if isinstance(result, tuple) else result
+                if not process:
+                    raise ValueError("The selected native runtime did not start.")
+
+        def wait_ready():
+            if was_running:
+                healthy, error = self._wait_for_update_health(process_name)
+                if not healthy:
+                    raise ValueError(error or "Native readiness checks failed.")
+
+        def save_selection(metadata):
+            if CONFIG_MANAGER.get_instance(instance_name, key) != original:
+                raise ValueError(
+                    "Native configuration changed before the release selection was saved."
+                )
+            live = CONFIG_MANAGER.get_instance(instance_name, key)
+            set_release_selection(
+                live,
+                selected_release(selected),
+                enabled=(
+                    selected.get("release_version_enabled")
+                    if "v2_release_version" not in selected
+                    else None
+                ),
+            )
+            CONFIG_MANAGER.save_config(process_name)
+
+        def retire_rollback(receipt):
+            for manager in self._native_runtime_managers():
+                manager.retire_runtime_rollback(receipt)
+
+        try:
+            if recovering:
+                resume_native_update(
+                    original,
+                    journal_root=self._native_runtime_journal_root(),
+                    data_root=CONFIG_MANAGER.get("data_root") or "/data",
+                    prepare_launch=prepare_launch,
+                    start_candidate=start_candidate,
+                    wait_ready=wait_ready,
+                    save_selection=save_selection,
+                    verify_admission=verify_admission,
+                )
+                return {
+                    "status": "updated",
+                    "message": "The retained native replacement was verified; runtime update recovery is complete.",
+                }
+            current = infinidysk_v2_runtime.installed_active_v2_version(original)
+            if not current:
+                return {
+                    "status": "error",
+                    "reason": "native_runtime_unverified",
+                    "message": "The installed native runtime could not be verified.",
+                }
+            plan = infinidysk_v2_runtime.resolve_v2_release(selected)
+            order = infinidysk_v2_runtime.compare_v2_releases(plan["release"], current)
+            if order <= 0:
+                return {
+                    "status": "no_update" if order == 0 else "error",
+                    "reason": None if order == 0 else "native_downgrade_unsupported",
+                    "message": (
+                        "No updates available for native InfiniDysk."
+                        if order == 0
+                        else "Native database downgrades are not supported; the installed runtime was preserved."
+                    ),
+                }
+            uid = int(CONFIG_MANAGER.get("puid") or 1000)
+            gid = int(CONFIG_MANAGER.get("pgid") or 1000)
+            with infinidysk_v2_runtime.stage_v2_runtime_update(
+                selected, plan, uid=uid, gid=gid
+            ) as (candidate, metadata):
+                perform_native_update(
+                    original,
+                    candidate,
+                    metadata,
+                    journal_root=self._native_runtime_journal_root(),
+                    data_root=CONFIG_MANAGER.get("data_root") or "/data",
+                    stop_current=stop_current,
+                    prepare_launch=prepare_launch,
+                    start_candidate=start_candidate,
+                    wait_ready=wait_ready,
+                    save_selection=save_selection,
+                    verify_admission=verify_admission,
+                    retire_rollback=retire_rollback,
+                    was_running=was_running,
+                    target_selector=selected_release(selected),
+                )
+            return {
+                "status": "updated",
+                "message": f"Updated native InfiniDysk to {plan['release']}.",
+                "current_version": plan["release"],
+            }
+        except (NativeUpdatePreflightError, NativeUpdateRecoveryRequired) as error:
+            if (
+                isinstance(error, NativeUpdatePreflightError)
+                and not recovering
+                and not stop_attempted
+                and not error.launched
+                and not error.receipt
+            ):
+                # Only a refused journal admission can preserve the running
+                # process. Re-read accepted state: an interrupted update or
+                # changed artifact must still follow the recovery path below.
+                try:
+                    fresh = native_update_state(
+                        original, self._native_runtime_journal_root()
+                    )
+                    terminal = fresh is None or (
+                        fresh.get("state") in {"completed", "restored"}
+                        and fresh.get("recovery_required") is False
+                    )
+                    if terminal and validate_native_update_launch(
+                        original,
+                        self._native_runtime_journal_root(),
+                        data_root=CONFIG_MANAGER.get("data_root") or "/data",
+                    ):
+                        self.logger.warning(
+                            "Native update preflight refused for %s: %s",
+                            process_name,
+                            error,
+                        )
+                        return {
+                            "status": "error",
+                            "reason": "native_update_preflight",
+                            "message": (
+                                f"{error} The installed runtime was preserved; "
+                                "no replacement was launched."
+                            ),
+                        }
+                except (OSError, ValueError, TypeError):
+                    pass
+            try:
+                if process_name in self.process_handler.process_names:
+                    self.process_handler.stop_process(
+                        process_name, disable_restart=True
+                    )
+                disable = getattr(self.process_handler, "_set_restart_disabled", None)
+                if callable(disable):
+                    disable(process_name, True)
+            except Exception:
+                self.logger.error(
+                    "Native replacement shutdown needs review; both runtimes and database evidence remain retained."
+                )
+            return self._native_runtime_recovery_status(
+                {
+                    **(error.receipt or {}),
+                    "launched": error.launched,
+                    "was_running": was_running,
+                },
+                original,
+            )
+        except NativeUpdateError as error:
+            if was_running and error.receipt.get("state") == "restored":
+                try:
+                    self.process_handler.start_prepared_process(process_name)
+                except Exception:
+                    self.logger.error(
+                        "The previous native runtime was restored but needs a manual restart."
+                    )
+            return {
+                "status": "error",
+                "reason": "native_update_failed",
+                "message": str(error),
+            }
+        except (OSError, ValueError, TypeError) as error:
+            return {
+                "status": "error",
+                "reason": "native_update_failed",
+                "message": str(error),
+            }
+        finally:
+            release_infinidysk_external_mutation(token)
+
+    def _native_provider_update_blocker(self, process_name, key, config):
+        if key != "infinidysk" or not infinidysk_v2_runtime.is_v2(config):
+            return None
+        running = any(
+            info.get("name") == process_name
+            and info.get("process_obj") is not None
+            and getattr(info["process_obj"], "returncode", 0) is None
+            for info in self.process_handler.processes.values()
+        )
+        if not running:
+            return None
+        try:
+            response = infinidysk_v2_runtime.native_api_request(
+                config,
+                "GET",
+                "/api/v1/database",
+                timeout=2,
+                data_root=CONFIG_MANAGER.get("data_root") or "/data",
+            )
+            body = response.get("body") or {}
+            if response.get("status") != 200 or not isinstance(body, dict):
+                return "Native provider state cannot be verified; no runtime mutation was attempted"
+            if body.get("migration"):
+                # Refresh the manager's persisted external-operation observation
+                # outside the global lifecycle lock before checking admission.
+                from utils.infinidysk_v2_postgres import INFINIDYSK_V2_POSTGRES_MANAGER
+
+                try:
+                    INFINIDYSK_V2_POSTGRES_MANAGER.status()
+                except (OSError, ValueError):
+                    pass
+                return "A native provider migration is active; runtime updates are deferred"
+        except (OSError, ValueError):
+            return "Native provider state cannot be verified; no runtime mutation was attempted"
+        return None
 
     def auto_update(
         self, process_name, enable_update, force_update_check: bool = False
@@ -2706,6 +4191,30 @@ class Update:
             reserve_infinidysk_external_mutation,
         )
 
+        native_key, native_instance = CONFIG_MANAGER.find_key_for_process(process_name)
+        native_config = (
+            CONFIG_MANAGER.get_instance(native_instance, native_key)
+            if native_key
+            else {}
+        )
+        native_blocker = self._native_provider_update_blocker(
+            process_name, native_key, native_config
+        )
+        if native_blocker:
+            return None, native_blocker
+        if native_key == "infinidysk" and infinidysk_v2_runtime.is_v2(native_config):
+            from utils.infinidysk_v2_update import native_update_state
+
+            state = native_update_state(
+                native_config, self._native_runtime_journal_root()
+            )
+            if state and state.get("recovery_required"):
+                return (
+                    None,
+                    self._native_runtime_recovery_status(state, native_config)[
+                        "message"
+                    ],
+                )
         mutation_token = None
         with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
             key, _ = CONFIG_MANAGER.find_key_for_process(process_name)
@@ -2751,6 +4260,19 @@ class Update:
         config = CONFIG_MANAGER.get_instance(instance_name, key)
         if not config:
             return None, f"Configuration for {process_name} not found."
+        if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config):
+            if infinidysk_v2_runtime.validate_active_v2_selection(config)[0]:
+                self._native_runtime_policy_blocker(allow_unlock=True)
+            config = CONFIG_MANAGER.get_instance(instance_name, key)
+            success, error = setup_project(self.process_handler, process_name)
+            if not success:
+                return None, error
+            process, error = self.start_process(
+                process_name, config, key, instance_name
+            )
+            if process and enable_update:
+                self.reschedule_auto_update(process_name)
+            return process, error
         try:
             self.reschedule_symlink_backup(process_name)
         except Exception as e:
@@ -2945,6 +4467,11 @@ class Update:
     def _infinidysk_migration_update_blocker(
         key, *, allow_pre_mutation_cold_boot: bool = False
     ):
+        from utils.installation_backup import installation_backup_blocker
+
+        installation = installation_backup_blocker()
+        if installation:
+            return installation
         """Return a safe reason while the shared admission lock is held."""
 
         from utils.infinidysk_migration_admission import (
@@ -2954,8 +4481,12 @@ class Update:
             infinidysk_namespace_pre_mutation_interrupted,
             infinidysk_namespace_recovery_pending,
             infinidysk_postgres_migration_active,
+            infinidysk_v2_jobs_active,
+            infinidysk_v2_recovery_pending,
         )
 
+        if infinidysk_v2_jobs_active() or infinidysk_v2_recovery_pending():
+            return "An InfiniDysk native migration owns the service lifecycle"
         if infinidysk_namespace_migration_active():
             if (
                 allow_pre_mutation_cold_boot
@@ -2979,7 +4510,13 @@ class Update:
             INFINIDYSK_MIGRATION_ADMISSION_LOCK,
         )
 
-        with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
+        if not INFINIDYSK_MIGRATION_ADMISSION_LOCK.acquire(blocking=False):
+            return {
+                "status": "deferred",
+                "reason": "update_admission_busy",
+                "message": "Scheduled update deferred while lifecycle admission is busy.",
+            }
+        try:
             blocker = self._infinidysk_migration_update_blocker(key)
             if blocker:
                 payload = {
@@ -2989,9 +4526,15 @@ class Update:
                 }
                 self._safe_record_update_status(process_name, payload)
                 return payload
-            return self._scheduled_update_check_admitted(
-                process_name, config, key, instance_name
-            )
+            if not (key == "infinidysk" and infinidysk_v2_runtime.is_v2(config)):
+                return self._scheduled_update_check_admitted(
+                    process_name, config, key, instance_name
+                )
+        finally:
+            INFINIDYSK_MIGRATION_ADMISSION_LOCK.release()
+        return self._scheduled_update_check_admitted(
+            process_name, config, key, instance_name
+        )
 
     def _scheduled_update_check_admitted(
         self, process_name, config, key, instance_name
@@ -3014,6 +4557,16 @@ class Update:
                 "status": "error",
                 "message": f"Scheduled update check failed for {process_name}.",
             }
+        # Avoid starting planned maintenance when a manual/boot update already
+        # owns this updater. The install path rechecks atomically before creating
+        # any install operation, covering a contender arriving after this probe.
+        if not self.updating.acquire(blocking=False):
+            return {
+                "status": "deferred",
+                "reason": "update_in_progress",
+                "message": "Scheduled update deferred while another update is running.",
+            }
+        self.updating.release()
         manager = getattr(self, "media_protection_manager", None)
         protection = None
         if manager is not None:
@@ -3032,7 +4585,12 @@ class Update:
             install_status = self._scheduled_update_check_unprotected(
                 process_name, config, key, instance_name
             )
-            success = True
+            success = isinstance(install_status, dict) and install_status.get(
+                "status"
+            ) in {
+                "updated",
+                "no_update",
+            }
         finally:
             if manager is not None and protection is not None:
                 manager.complete_planned(protection.get("token"), success=success)
@@ -3041,17 +4599,36 @@ class Update:
     def _scheduled_update_check_unprotected(
         self, process_name, config, key, instance_name
     ):
-        operation_id = INSTALL_CACHE.begin_operation(process_name)
-        self._active_install_operation = operation_id
-        success = False
-        payload = None
-        with self.updating:
+        if not self.updating.acquire(blocking=False):
+            return {
+                "status": "deferred",
+                "reason": "update_in_progress",
+                "message": "Scheduled update deferred while another update is running.",
+            }
+        try:
+            operation_id = INSTALL_CACHE.begin_operation(process_name)
+            self._active_install_operation = operation_id
+            success = False
+            payload = None
             timing_started = self._begin_update_timing(process_name)
             try:
                 self.logger.info(
                     f"Performing scheduled update check for {process_name}"
                 )
                 INSTALL_CACHE.update_operation(operation_id, stage="checking")
+                if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config):
+                    payload = self._update_native_runtime(
+                        process_name, config, key, instance_name
+                    )
+                    success = payload.get("status") in {"updated", "no_update"}
+                    INSTALL_CACHE.update_operation(
+                        operation_id,
+                        stage="complete" if success else "failed",
+                        status="completed" if success else "failed",
+                        message=str(payload.get("message") or "")[:1000],
+                    )
+                    self._safe_record_update_status(process_name, payload)
+                    return payload
                 success, error = self.update_check(
                     process_name, config, key, instance_name
                 )
@@ -3073,7 +4650,7 @@ class Update:
                             status="failed",
                             message=str(error)[:1000],
                         )
-                        raise RuntimeError(error)
+                        raise ScheduledUpdateFailed(payload)
                 else:
                     payload = {"status": "updated", "message": str(error)}
                     INSTALL_CACHE.update_operation(
@@ -3085,19 +4662,52 @@ class Update:
                 self._safe_record_update_status(process_name, payload)
                 return payload
             finally:
-                if not success:
-                    self._recover_pending_snapshot(process_name)
-                if timing_started:
-                    self._finish_update_timing(process_name, payload)
-                self._active_install_operation = None
+                try:
+                    if not success and not (
+                        key == "infinidysk" and infinidysk_v2_runtime.is_v2(config)
+                    ):
+                        try:
+                            self._recover_pending_snapshot(process_name)
+                        except Exception as recovery_error:
+                            self.logger.error(
+                                "Rollback failed for %s: %s",
+                                process_name,
+                                recovery_error,
+                                exc_info=True,
+                            )
+                finally:
+                    try:
+                        if timing_started:
+                            self._finish_update_timing(process_name, payload)
+                    finally:
+                        self._active_install_operation = None
+        finally:
+            self.updating.release()
 
     def update_check(self, process_name, config, key, instance_name):
+        if key == "infinidysk" and infinidysk_v2_runtime.is_v2(config):
+            payload = self._update_native_runtime(
+                process_name, config, key, instance_name
+            )
+            self._safe_record_update_status(process_name, payload)
+            return (
+                payload.get("status") == "updated",
+                payload.get("message") or "Native runtime update failed.",
+            )
+        if key == "audiobookshelf":
+            return self._update_audiobookshelf(process_name, config, key, instance_name)
+        if key in {"whisparr", "whisparr-v3"}:
+            return self._update_whisparr(process_name, config, key, instance_name)
         commit_sha = str(config.get("commit_sha") or "").strip().lower()
         if commit_sha:
             return (
                 False,
                 f"No updates available for {process_name}: pinned to commit {commit_sha[:12]}.",
             )
+        if key == "infinidysk":
+            supported, error = validate_infinidysk_source(config, self.downloader)
+            if not supported:
+                return False, error
 
         if key == "plex":
             return self.update_check_plex(process_name, config, key, instance_name)
@@ -3519,6 +5129,15 @@ class Update:
     ):
         if not target_version:
             return False, f"No updates available for {process_name}."
+        if key in {"whisparr", "whisparr-v3"}:
+            selected = {
+                **config,
+                "pinned_version": target_version,
+                "release_version_enabled": False,
+            }
+            return self._update_whisparr(
+                process_name, config, key, instance_name, target_config=selected
+            )
 
         versions = Versions()
         install_dir = config.get("install_dir")
@@ -3669,6 +5288,8 @@ class Update:
         return True, f"Updated {process_name} to {latest_version}."
 
     def update_check_arr_latest(self, process_name, config, key, instance_name):
+        if key in {"whisparr", "whisparr-v3"}:
+            return self._update_whisparr(process_name, config, key, instance_name)
         versions = Versions()
         install_dir = config.get("install_dir")
         if install_dir:
@@ -3875,9 +5496,21 @@ class Update:
                 normalized.append(relative)
             else:
                 normalized.append(text)
+        if key == "tautulli":
+            return tautulli_persistent_excludes(target_dir, normalized)
         return normalized
 
     def _snapshot_target(self, key, config):
+        if key == "audiobookshelf":
+            try:
+                runtime = audiobookshelf_paths(config)["runtime_dir"]
+            except AudiobookshelfConfigurationError:
+                return None
+            return (
+                os.path.realpath(runtime)
+                if audiobookshelf_runtime_ready(runtime)
+                else None
+            )
         if key in {
             "plex",
             "jellyfin",
@@ -4246,7 +5879,7 @@ class Update:
             elif error:
                 self.logger.warning("Decypharr config patch failed: %s", error)
 
-        if key == "infinidysk":
+        if key == "infinidysk" and not infinidysk_v2_runtime.is_v2(config):
             if self.process_handler.shutting_down:
                 return process, "Shutdown requested"
             from utils.nzbdav_settings import patch_nzbdav_config

@@ -1304,6 +1304,30 @@
         },
         "env": {
           "type": "object"
+        },
+        "backup_destination_id": {
+          "type": "string",
+          "pattern": "^$|^@default$|^[a-z0-9][a-z0-9_-]{0,63}$",
+          "description": "Optional registered cold backup destination; empty preserves the existing path and @default explicitly follows the shared default."
+        },
+        "battery_mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "standalone",
+            "embedded"
+          ],
+          "description": "Clyde metadata layout. Auto uses the selected official source contract and verifies installed files; legacy sources and custom standalone commands remain supported."
+        },
+        "mount_backend": {
+          "type": "string",
+          "enum": ["auto", "builtin", "zurg", "external"],
+          "description": "Auto preserves the native mount selection; fresh supported Clyde sources use the built-in mount. Zurg provisions the legacy Zurg/rclone arrangement; external uses an existing mount. This setting does not rewrite native library paths or enable the native engine."
+        },
+        "use_phalanx_db": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the optional PhalanxDB companion for the selected CLI arrangement."
         }
       },
       "required": [
@@ -1511,6 +1535,11 @@
         },
         "api_keys": {
           "type": "object"
+        },
+        "backup_destination_id": {
+          "type": "string",
+          "pattern": "^$|^@default$|^[a-z0-9][a-z0-9_-]{0,63}$",
+          "description": "Optional registered cold backup destination; empty preserves the existing path and @default explicitly follows the shared default."
         }
       },
       "required": [
@@ -1542,6 +1571,32 @@
     "infinidysk": {
       "type": "object",
       "properties": {
+        "runtime_generation": {
+          "type": "string",
+          "enum": [
+            "1",
+            "2"
+          ]
+        },
+        "mount_backend": {
+          "type": "string",
+          "enum": [
+            "rclone",
+            "fuse"
+          ]
+        },
+        "mount_path": {
+          "type": "string",
+          "pattern": "^/[^\\u0000]*$"
+        },
+        "v2_runtime_dir": {
+          "type": "string",
+          "pattern": "^/[^\\u0000]*$"
+        },
+        "v2_data_dir": {
+          "type": "string",
+          "pattern": "^$|^/[^\\u0000]*$"
+        },
         "enabled": {
           "type": "boolean"
         },
@@ -1669,7 +1724,18 @@
           "type": "string"
         },
         "env": {
-          "type": "object"
+          "type": "object",
+          "properties": {
+            "INFINIDYSK__SAB__API_KEY": {
+              "type": "string",
+              "description": "InfiniDysk 2 download-client API key. An explicit value controls the next native launch. When blank or missing, DUMB preserves the native key at launch and saves its effective value after successful native startup or prepared activation. A fresh installation creates its key once. This is separate from the native administrative key and the generation 1 frontend/backend key."
+            }
+          }
+        },
+        "backup_destination_id": {
+          "type": "string",
+          "pattern": "^$|^@default$|^[a-z0-9][a-z0-9_-]{0,63}$",
+          "description": "Optional registered cold backup destination; empty preserves the existing path and @default explicitly follows the shared default."
         }
       },
       "required": [
@@ -1698,6 +1764,26 @@
         "log_file",
         "webdav_password",
         "env"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "runtime_generation": { "const": "2" },
+              "release_version_enabled": { "const": true }
+            },
+            "required": ["runtime_generation", "release_version_enabled"]
+          },
+          "then": {
+            "properties": {
+              "release_version": {
+                "type": "string",
+                "maxLength": 128,
+                "pattern": "^(|latest|v?2\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?)$"
+              }
+            }
+          }
+        }
       ]
     },
     "emby": {
@@ -2624,6 +2710,17 @@
               ]
             }
           }
+        },
+        "arr_instances": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true,
+          "description": "Exact family.instance assignments; null preserves legacy workflow selection and an empty list selects none."
         }
       },
       "required": [
@@ -2906,6 +3003,17 @@
               ]
             }
           }
+        },
+        "arr_instances": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true,
+          "description": "Exact family.instance assignments; null preserves legacy workflow selection and an empty list selects none."
         }
       },
       "required": [
@@ -3292,6 +3400,17 @@
                 },
                 "env": {
                   "type": "object"
+                },
+                "arr_instances": {
+                  "type": [
+                    "null",
+                    "array"
+                  ],
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true,
+                  "description": "Exact family.instance Arr assignments. Null preserves legacy all-enabled routing; an empty list selects none."
                 }
               },
               "required": [
@@ -3718,6 +3837,29 @@
         },
         "wait_for_dir": {
           "type": "string"
+        },
+        "backup_destination_id": {
+          "type": "string",
+          "pattern": "^$|^@default$|^[a-z0-9][a-z0-9_-]{0,63}$",
+          "description": "Optional registered cold backup destination; empty preserves the existing path and @default explicitly follows the shared default."
+        },
+        "api_keys": {
+          "type": "object",
+          "properties": {
+            "realdebrid": {
+              "type": "string"
+            },
+            "alldebrid": {
+              "type": "string"
+            },
+            "debridlink": {
+              "type": "string"
+            },
+            "torbox": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
         }
       },
       "required": [
@@ -4029,6 +4171,140 @@
             ".*": {
               "type": "object",
               "properties": {
+                "whisparr_profiles": {
+                  "type": "object",
+                  "description": "Managed saved v2 and Eros profiles. DUMB selects their data paths and release settings when whisparr_version changes.",
+                  "additionalProperties": false,
+                  "properties": {
+                    "v2": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "initialized": {
+                          "type": "boolean"
+                        },
+                        "config_dir": {
+                          "type": "string"
+                        },
+                        "config_file": {
+                          "type": "string"
+                        },
+                        "log_file": {
+                          "type": "string"
+                        },
+                        "install_dir": {
+                          "type": "string"
+                        },
+                        "command": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "release_version_enabled": {
+                          "type": "boolean"
+                        },
+                        "release_version": {
+                          "type": "string"
+                        },
+                        "pinned_version": {
+                          "type": "string"
+                        },
+                        "branch": {
+                          "type": "string"
+                        },
+                        "branch_enabled": {
+                          "type": "boolean"
+                        },
+                        "commit_sha": {
+                          "type": "string"
+                        },
+                        "repo_owner": {
+                          "type": "string"
+                        },
+                        "repo_name": {
+                          "type": "string"
+                        },
+                        "source_config_dir": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "v3": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "initialized": {
+                          "type": "boolean"
+                        },
+                        "config_dir": {
+                          "type": "string"
+                        },
+                        "config_file": {
+                          "type": "string"
+                        },
+                        "log_file": {
+                          "type": "string"
+                        },
+                        "install_dir": {
+                          "type": "string"
+                        },
+                        "command": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "release_version_enabled": {
+                          "type": "boolean"
+                        },
+                        "release_version": {
+                          "type": "string"
+                        },
+                        "pinned_version": {
+                          "type": "string"
+                        },
+                        "branch": {
+                          "type": "string"
+                        },
+                        "branch_enabled": {
+                          "type": "boolean"
+                        },
+                        "commit_sha": {
+                          "type": "string"
+                        },
+                        "repo_owner": {
+                          "type": "string"
+                        },
+                        "repo_name": {
+                          "type": "string"
+                        },
+                        "source_config_dir": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                },
+                "install_dir": {
+                  "type": "string"
+                },
+                "log_file": {
+                  "type": "string"
+                },
+                "commit_sha": {
+                  "type": "string",
+                  "description": "Source/commit builds are unsupported for Whisparr; leave empty."
+                },
+                "whisparr_version": {
+                  "type": "string",
+                  "enum": [
+                    "",
+                    "v2",
+                    "v3"
+                  ],
+                  "description": "Empty detects the existing version. v2 and v3 (Eros) select separate saved SQLite profiles; PostgreSQL requires separate instances."
+                },
                 "enabled": {
                   "type": "boolean"
                 },
@@ -5424,6 +5700,222 @@
         "tunnel_token",
         "env"
       ]
+    },
+    "backup_storage": {
+      "type": "object",
+      "properties": {
+        "default_destination_id": {
+          "type": "string",
+          "pattern": "^$|^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "profiles": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 120
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "allow_shared_permissions": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "path",
+              "enabled"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "default_destination_id",
+        "profiles"
+      ],
+      "additionalProperties": false
+    },
+    "audiobookshelf": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "process_name": {
+          "type": "string"
+        },
+        "repo_owner": {
+          "type": "string"
+        },
+        "repo_name": {
+          "type": "string"
+        },
+        "release_version_enabled": {
+          "type": "boolean"
+        },
+        "release_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^(?:latest|v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)$"
+        },
+        "commit_sha": {
+          "type": "string",
+          "pattern": "^(?:|[0-9a-fA-F]{40})$"
+        },
+        "branch_enabled": {
+          "type": "boolean"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "suppress_logging": {
+          "type": "boolean"
+        },
+        "log_level": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "auto_update": {
+          "type": "boolean"
+        },
+        "auto_update_mode": {
+          "type": "string",
+          "enum": [
+            "install",
+            "check_only"
+          ]
+        },
+        "auto_update_interval": {
+          "type": "number"
+        },
+        "auto_update_start_time": {
+          "type": "string",
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"
+        },
+        "runtime_dir": {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^/"
+        },
+        "config_dir": {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^/"
+        },
+        "metadata_dir": {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^/"
+        },
+        "log_file": {
+          "type": "string"
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "enabled",
+        "process_name",
+        "repo_owner",
+        "repo_name",
+        "release_version_enabled",
+        "release_version",
+        "suppress_logging",
+        "log_level",
+        "port",
+        "auto_update",
+        "auto_update_mode",
+        "auto_update_interval",
+        "auto_update_start_time",
+        "runtime_dir",
+        "config_dir",
+        "metadata_dir",
+        "log_file",
+        "command",
+        "env"
+      ]
+    },
+    "installation_backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "destination_id": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "interval_hours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8760
+        },
+        "keep_last": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "compression": {
+          "type": "string",
+          "enum": [
+            "none",
+            "zstd"
+          ]
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "installation",
+            "services"
+          ]
+        },
+        "service_ids": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "required": [
+        "enabled",
+        "destination_id",
+        "interval_hours",
+        "keep_last",
+        "compression",
+        "scope",
+        "service_ids"
+      ]
     }
   },
   "required": [
@@ -5467,6 +5959,9 @@
     "zurg",
     "traefik_proxy_admin",
     "authelia",
-    "cloudflared"
+    "cloudflared",
+    "backup_storage",
+    "audiobookshelf",
+    "installation_backup"
   ]
 }

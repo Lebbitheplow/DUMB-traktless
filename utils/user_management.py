@@ -1,6 +1,8 @@
 from utils.config_loader import CONFIG_MANAGER as config
 from utils.global_logger import logger
 from utils.resource_limits import available_cpu_count
+from utils.cli_debrid_runtime import cli_battery_is_managed, prepare_cli_debrid_runtime
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import os
 import time
@@ -28,7 +30,166 @@ NETWORK_FILESYSTEM_TYPES = {
     "sshfs",
 }
 NETWORK_FILESYSTEM_WORKER_LIMIT = 16
-CONTROLLER_OWNED_CONFIG_ENTRIES = frozenset({"arr-postgres-migration"})
+PRIVATE_CONTROLLER_CONFIG_ENTRIES = frozenset(
+    {".dumb-setup", "installation-backups", "backup-storage"}
+)
+CONTROLLER_OWNED_CONFIG_ENTRIES = (
+    frozenset({"arr-postgres-migration"}) | PRIVATE_CONTROLLER_CONFIG_ENTRIES
+)
+
+
+def _controller_state_mount_id(descriptor):
+    with open(f"/proc/self/fdinfo/{descriptor}", encoding="ascii") as handle:
+        for line in handle.read(16384).splitlines():
+            if line.startswith("mnt_id:"):
+                return int(line.split(":", 1)[1])
+    raise ValueError("Mount identity is unavailable.")
+
+
+def _controller_state_stamp(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _repair_private_controller_tree(
+    directory, owner_uid, owner_gid, managed_uid, managed_gid
+):
+    """Repair only fixed private controller state after a complete safe preflight.
+
+    Old startup ownership traversal could assign these trees to the configured
+    service UID. That known owner is eligible for migration; links, mounts,
+    foreign owners, shared permissions and malformed file types are not.
+    A private directory may inherit SGID from the config mount: remove only
+    that harmless inheritance after the entire tree passes validation.
+    Record bytes and the SetupStore validation contract remain unchanged.
+    """
+    root_fd = -1
+    rows = []
+    allowed_uids = {owner_uid, managed_uid}
+    allowed_gids = {owner_gid, managed_gid}
+
+    def inspect(descriptor, mount_id):
+        info = os.fstat(descriptor)
+        kind = "Directory" if stat.S_ISDIR(info.st_mode) else "State file"
+        if info.st_uid not in allowed_uids:
+            raise ValueError(
+                f"{kind} owner UID {info.st_uid} is not an eligible controller or configured service owner."
+            )
+        if info.st_gid not in allowed_gids:
+            raise ValueError(
+                f"{kind} owner GID {info.st_gid} is not an eligible controller or configured service group."
+            )
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o077:
+            raise ValueError(
+                f"{kind} mode {mode:04o} grants group or other access; private controller state must remain private."
+            )
+        special = mode & 0o7000
+        if special and not (stat.S_ISDIR(info.st_mode) and special == stat.S_ISGID):
+            raise ValueError(
+                f"{kind} mode {mode:04o} has unsupported special permission bits."
+            )
+        if _controller_state_mount_id(descriptor) != mount_id:
+            raise ValueError(
+                "Private state crosses a mounted filesystem or its mount identity changed."
+            )
+        if stat.S_ISREG(info.st_mode):
+            if info.st_nlink != 1 or info.st_size > 8 * 1024 * 1024:
+                raise ValueError("Unsafe hard link or oversized state file.")
+        elif not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Unsupported state file type.")
+        return info
+
+    def walk(descriptor, relative, depth, mount_id):
+        if depth > 64 or len(rows) >= 10000:
+            raise ValueError("Private state exceeds the supported traversal bound.")
+        info = inspect(descriptor, mount_id)
+        rows.append((relative, _controller_state_stamp(info)))
+        if not stat.S_ISDIR(info.st_mode):
+            return
+        before = _controller_state_stamp(info)
+        with os.scandir(descriptor) as entries:
+            for entry in entries:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+                child = os.open(entry.name, flags, dir_fd=descriptor)
+                try:
+                    walk(
+                        child,
+                        relative + (entry.name,),
+                        depth + 1,
+                        mount_id,
+                    )
+                finally:
+                    os.close(child)
+        if before != _controller_state_stamp(os.fstat(descriptor)):
+            raise ValueError("Private state changed during validation.")
+
+    def open_relative(relative, mount_id):
+        current = os.dup(root_fd)
+        try:
+            for index, part in enumerate(relative):
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+                if index < len(relative) - 1:
+                    flags |= os.O_DIRECTORY
+                child = os.open(part, flags, dir_fd=current)
+                os.close(current)
+                current = child
+                if _controller_state_mount_id(current) != mount_id:
+                    raise ValueError("Private state mount changed.")
+            return os.dup(current)
+        finally:
+            os.close(current)
+
+    try:
+        root_fd = os.open(
+            directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+        parent_fd = os.open(
+            str(Path(directory).parent),
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+        )
+        try:
+            mount_id = _controller_state_mount_id(parent_fd)
+            walk(root_fd, (), 0, mount_id)
+        finally:
+            os.close(parent_fd)
+        # No ownership changes occur until every entry has passed preflight.
+        for relative, expected in rows:
+            descriptor = open_relative(relative, mount_id)
+            try:
+                info = inspect(descriptor, mount_id)
+                if _controller_state_stamp(info) != expected:
+                    raise ValueError("Private state changed before ownership repair.")
+                if (info.st_uid, info.st_gid) != (owner_uid, owner_gid):
+                    os.fchown(descriptor, owner_uid, owner_gid)
+                if stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISGID:
+                    os.fchmod(descriptor, stat.S_IMODE(info.st_mode) & ~stat.S_ISGID)
+            finally:
+                os.close(descriptor)
+        return True, None
+    except (OSError, ValueError) as error:
+        reason = str(error) if isinstance(error, ValueError) else type(error).__name__
+        message = (
+            f"Private controller state {Path(directory).name} requires review "
+            f"(controller UID {owner_uid}, configured PUID {managed_uid}): {reason} "
+            "Preserve existing records. Restore controller ownership only for "
+            "reviewed private regular files, or recover a verified private backup; "
+            "do not delete state or follow links."
+        )
+        logger.error("%s", message)
+        return False, message
+    finally:
+        if root_fd >= 0:
+            os.close(root_fd)
 
 
 def _available_cpu_count():
@@ -238,9 +399,18 @@ def chown_startup_directory(
         with os.scandir(directory) as entries:
             for entry in entries:
                 if entry.name in controller_owned_entries:
-                    success, error = _repair_controller_owned_tree(
-                        entry.path, controller_uid, controller_gid
-                    )
+                    if entry.name in PRIVATE_CONTROLLER_CONFIG_ENTRIES:
+                        success, error = _repair_private_controller_tree(
+                            entry.path,
+                            controller_uid,
+                            controller_gid,
+                            user_id,
+                            group_id,
+                        )
+                    else:
+                        success, error = _repair_controller_owned_tree(
+                            entry.path, controller_uid, controller_gid
+                        )
                     if not success:
                         return False, error
                     skipped += 1
@@ -365,11 +535,39 @@ def cleanup_broken_symlinks(directory):
                 logger.warning(f"Failed to remove broken symlink: {path}: {e}")
 
 
+def _prepare_managed_cli_runtime():
+    cli = config.get("cli_debrid", {}) or {}
+    battery = config.get("cli_battery", {}) or {}
+    if not isinstance(cli, dict) or not isinstance(battery, dict):
+        return
+    if not (
+        cli.get("enabled")
+        or (battery.get("enabled") and cli_battery_is_managed(cli, battery))
+    ):
+        return
+    # Fresh/custom checkouts are installed later. Their mandatory post-extract
+    # and prelaunch checks create the data alias once the runtime exists.
+    if not Path(cli.get("config_dir") or "/cli_debrid").is_dir():
+        return
+    success, error = prepare_cli_debrid_runtime(
+        cli, config.get("data_root", "/data"), user_id, group_id
+    )
+    if not success:
+        raise RuntimeError(error)
+
+
+def _major_migration_recovery_pending():
+    from utils.infinidysk_migration_admission import infinidysk_major_recovery_pending
+
+    return infinidysk_major_recovery_pending()
+
+
 def migrate_symlinks():
     data_root = str(config.get("data_root")) or "/data"
     logger.debug(f"Data root for symlinks: {data_root}")
     try:
         if is_mount(data_root):
+            _prepare_managed_cli_runtime()
             cleanup_broken_symlinks(data_root)
 
             symlink_map = [
@@ -378,7 +576,6 @@ def migrate_symlinks():
                 ("/postgres_data", os.path.join(data_root, "postgres")),
                 ("/pgadmin/data", os.path.join(data_root, "pgadmin")),
                 ("/zilean/app/data", os.path.join(data_root, "zilean")),
-                ("/cli_debrid/data", os.path.join(data_root, "cli_debrid")),
                 ("/phalanx_db/data", os.path.join(data_root, "phalanx_db")),
                 ("/decypharr", os.path.join(data_root, "decypharr")),
                 ("/plex", os.path.join(data_root, "plex")),
@@ -404,6 +601,7 @@ def migrate_symlinks():
                 ("/pulsarr", os.path.join(data_root, "pulsarr")),
                 ("/maintainerr", os.path.join(data_root, "maintainerr")),
                 ("/aiostreams", os.path.join(data_root, "aiostreams")),
+                ("/audiobookshelf", os.path.join(data_root, "audiobookshelf")),
                 ("/mediastorm", os.path.join(data_root, "mediastorm")),
                 ("/altmount", os.path.join(data_root, "altmount")),
             ]
@@ -418,7 +616,16 @@ def migrate_symlinks():
                 or os.path.lexists("/nzbdav")
                 or os.path.exists(legacy_nzbdav_data)
             )
-            if legacy_namespace:
+            if (
+                str(infinidysk_config.get("runtime_generation") or "1") == "2"
+                or _major_migration_recovery_pending()
+            ):
+                # A low-space job may deliberately leave this legacy source
+                # absent. Recreating it here would obstruct archive recovery.
+                logger.debug(
+                    "Preserving legacy InfiniDysk paths during native/recovery boot."
+                )
+            elif legacy_namespace:
                 # Existing installations keep this root until a guarded full
                 # namespace migration is available and explicitly selected.
                 symlink_map.append(("/nzbdav", legacy_nzbdav_data))
@@ -436,6 +643,23 @@ def migrate_symlinks():
     except Exception as e:
         logger.error(f"Error during symlink migration: {e}")
         raise
+
+
+def ensure_gpu_group_membership(username):
+    """Grant the managed account existing GPU groups without changing devices."""
+    if not os.path.isdir("/dev/dri"):
+        return
+    account = pwd.getpwnam(username)
+    groups = []
+    for name in ("render", "video"):
+        try:
+            group = grp.getgrnam(name)
+        except KeyError:
+            continue
+        if account.pw_gid != group.gr_gid and username not in group.gr_mem:
+            groups.append(name)
+    if groups:
+        subprocess.run(["usermod", "-aG", ",".join(groups), username], check=True)
 
 
 def create_system_user(username="DUMB"):
@@ -460,6 +684,7 @@ def create_system_user(username="DUMB"):
         try:
             pwd.getpwnam(username)
             logger.debug(f"User '{username}' with UID {user_id} already exists.")
+            ensure_gpu_group_membership(username)
             migrate_symlinks()
             return
         except KeyError:
@@ -481,6 +706,7 @@ def create_system_user(username="DUMB"):
             f"Writing to /etc/passwd took {passwd_write_end - passwd_write_start:.2f} seconds"
         )
 
+        ensure_gpu_group_membership(username)
         user_password = _generate_user_password()
         hashed_password = _hash_user_password(user_password)
         _set_user_password(username, hashed_password)
@@ -492,8 +718,6 @@ def create_system_user(username="DUMB"):
         debrid_mount_base_dir = "/mnt/debrid"
         riven_dir = "/riven/backend/data"
         zilean_dir = "/zilean/app/data"
-        cli_debrid_dir = "/cli_debrid/data"
-        cli_debrid_utilities_dir = "/cli_debrid/utilities"
 
         rclone_instances = config.get("rclone", {}).get("instances", {})
 
@@ -530,8 +754,7 @@ def create_system_user(username="DUMB"):
         chown_recursive(riven_dir, user_id, group_id)
         chown_recursive(home_dir, user_id, group_id)
         chown_recursive(zilean_dir, user_id, group_id)
-        chown_recursive(cli_debrid_dir, user_id, group_id)
-        chown_recursive(cli_debrid_utilities_dir, user_id, group_id)
+        _prepare_managed_cli_runtime()
 
         for instance_name, instance_config in rclone_instances.items():
             if instance_config.get("enabled", False):

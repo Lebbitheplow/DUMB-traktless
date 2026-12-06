@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Depends, Query, Request
+from fastapi import APIRouter, HTTPException, Depends, Query, Request, Response
 from typing import Union, Optional, Dict, Any, List
 from pydantic import BaseModel
 import copy
@@ -9,6 +9,7 @@ from utils.dependencies import (
     get_optional_current_user,
 )
 from utils.config_loader import CONFIG_MANAGER, find_service_config
+from utils.infinidysk_v2_support import generation, validate_candidate
 from utils.infinidysk_migration_admission import (
     INFINIDYSK_MIGRATION_ADMISSION_LOCK,
     infinidysk_namespace_migration_active,
@@ -486,38 +487,44 @@ def _parse_postgresql_setting_line(line):
     if not body.strip() or body.lstrip().startswith("#"):
         return None
 
-    match = re.match(
-        r"^(?P<indent>[ \t]*)(?P<key>[A-Za-z_][A-Za-z0-9_.]*)(?P<tail>.*)$",
-        body,
-    )
-    if not match:
-        raise ValueError("invalid PostgreSQL setting name")
+    if "\n" in body:
+        raise ValueError("invalid PostgreSQL setting line")
 
-    tail = match.group("tail")
+    # Scan the key once; an overlapping key/tail regex can backtrack
+    # quadratically when a future caller supplies a malformed multiline value.
+    cursor = 0
+    while cursor < len(body) and body[cursor] in " \t":
+        cursor += 1
+    key_start = cursor
+    initial = "_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    if cursor == len(body) or body[cursor] not in initial:
+        raise ValueError("invalid PostgreSQL setting name")
+    cursor += 1
+    allowed = initial + "0123456789."
+    while cursor < len(body) and body[cursor] in allowed:
+        cursor += 1
+    key = body[key_start:cursor]
+    tail = body[cursor:]
     separator_match = re.match(r"^[ \t]*=[ \t]*", tail)
     if separator_match:
         separator = separator_match.group(0)
     else:
         separator_match = re.match(r"^[ \t]+", tail)
         if not separator_match:
-            raise ValueError(
-                f"PostgreSQL setting {match.group('key')} is missing a separator"
-            )
+            raise ValueError(f"PostgreSQL setting {key} is missing a separator")
         separator = separator_match.group(0)
 
     raw_value, suffix, unterminated_quote = _split_postgresql_value_comment(
         tail[len(separator) :]
     )
     if not raw_value:
-        raise ValueError(f"PostgreSQL setting {match.group('key')} has no value")
+        raise ValueError(f"PostgreSQL setting {key} has no value")
     if unterminated_quote:
-        raise ValueError(
-            f"PostgreSQL setting {match.group('key')} has an unterminated quote"
-        )
+        raise ValueError(f"PostgreSQL setting {key} has an unterminated quote")
 
     return {
-        "indent": match.group("indent"),
-        "key": match.group("key"),
+        "indent": body[:key_start],
+        "key": key,
         "separator": separator,
         "raw_value": raw_value,
         "suffix": suffix,
@@ -852,6 +859,32 @@ def _reject_infinidysk_postgres_reversal(
 ) -> None:
     """Reject API edits that would break PostgreSQL data or cutover evidence."""
 
+    safe, error = validate_candidate(
+        current_service,
+        candidate_service,
+        data_root=CONFIG_MANAGER.get("data_root") or "/data",
+    )
+    if not safe:
+        raise HTTPException(status_code=400, detail=error)
+    if generation(candidate_service) == "2":
+        if candidate_postgres_config is not None:
+            guarded = ("host", "port", "user", "password", "config_dir")
+            if any(
+                current_postgres_config.get(key) != candidate_postgres_config.get(key)
+                for key in guarded
+            ):
+                from utils.infinidysk_v2_runtime import native_database_url
+
+                url = native_database_url(
+                    candidate_service, CONFIG_MANAGER.get("data_root") or "/data"
+                )
+                if str(url or "").startswith(("postgres:", "postgresql:")):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Native PostgreSQL connection changes need a coordinated provider maintenance operation.",
+                    )
+        return
+
     from utils.service_postgres import validate_infinidysk_postgres_candidate_update
 
     safe, error = validate_infinidysk_postgres_candidate_update(
@@ -862,6 +895,39 @@ def _reject_infinidysk_postgres_reversal(
     )
     if not safe:
         raise HTTPException(status_code=400, detail=error)
+
+
+def _validate_whisparr_update(
+    candidate_service, previous_service=None, *, instance_name=None
+):
+    from utils.whisparr_profiles import (
+        plan_whisparr_profile,
+        whisparr_profile_defaults,
+    )
+    from utils.whisparr_settings import (
+        WhisparrConfigurationError,
+        resolve_whisparr_version,
+    )
+
+    try:
+        candidate_service = copy.deepcopy(candidate_service)
+        if previous_service:
+            candidate_service.setdefault(
+                "whisparr_profiles", whisparr_profile_defaults()
+            )
+        else:
+            # New instances have no controller history to restore. Never turn
+            # submitted profile tables into authoritative pending seed state.
+            candidate_service["whisparr_profiles"] = whisparr_profile_defaults()
+        candidate = plan_whisparr_profile(
+            previous_service if previous_service else candidate_service,
+            candidate_service,
+            instance_name=instance_name,
+        )
+        resolve_whisparr_version(candidate)
+        return candidate
+    except WhisparrConfigurationError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
 
 
 @config_router.get("/")
@@ -936,6 +1002,7 @@ async def update_config(
 
         allowed_schema_keys = set((instance_schema.get("properties") or {}).keys())
         allowed_dynamic_keys = {
+            "backup_destination_id",
             "symlink_backup_enabled",
             "symlink_backup_interval",
             "symlink_backup_start_time",
@@ -945,6 +1012,20 @@ async def update_config(
             "symlink_backup_roots",
         }
         config_key, _ = CONFIG_MANAGER.find_key_for_process(process_name)
+        if config_key == "whisparr":
+            normalized = _validate_whisparr_update(
+                merged, service_config, instance_name=path_parts[-1]
+            )
+            updates = {
+                **updates,
+                **{
+                    key: value
+                    for key, value in normalized.items()
+                    if key not in merged or value != merged[key]
+                },
+            }
+            merged = normalized
+            validate(instance=merged, schema=instance_schema)
         guarded_service = config_key in {"infinidysk", "postgres"}
         with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
             namespace_blocked = infinidysk_namespace_migration_active()
@@ -1032,11 +1113,14 @@ async def update_config(
                     "InfiniDysk auto-sync after config update skipped: %s", exc
                 )
 
-        return {
+        result = {
             "status": "service config updated",
             "process_name": process_name,
             "persisted": persist,
         }
+        if config_key == "whisparr":
+            result["config"] = copy.deepcopy(service_config)
+        return result
 
     before_global_config = copy.deepcopy(CONFIG_MANAGER.config)
     updates = _preserve_redacted_notification_secrets(
@@ -1079,6 +1163,21 @@ async def update_config(
             status_code=400,
             detail=f"Validation error in global update at '{loc}': {detail}",
         )
+
+    if "whisparr" in updates:
+        previous_instances = (
+            CONFIG_MANAGER.config.get("whisparr", {}).get("instances", {}) or {}
+        )
+        candidates = merged_config.get("whisparr", {}).get("instances", {}) or {}
+        for instance_name, instance in candidates.items():
+            normalized = _validate_whisparr_update(
+                instance,
+                previous_instances.get(instance_name, {}),
+                instance_name=instance_name,
+            )
+            candidates[instance_name] = normalized
+        # Persist the normalized profile paths along with the user's updates.
+        updates["whisparr"] = copy.deepcopy(merged_config["whisparr"])
 
     infinidysk_updates = updates.get("infinidysk")
     guarded_update = isinstance(infinidysk_updates, dict) or "postgres" in updates
@@ -1311,20 +1410,86 @@ async def get_service_ui_map(
         raise HTTPException(status_code=500, detail="Failed to build service map")
 
 
+@config_router.get("/embedded-ui-routing/{service_name}")
+async def get_embedded_ui_routing(
+    service_name: str,
+    response: Response,
+    logger=Depends(get_logger),
+):
+    """Return only the runtime proof needed to select an InfiniDysk adapter.
+
+    An iframe cannot send the dashboard bearer stored in browser storage. This
+    deliberately public, read-only identity contains no connection details and
+    does not grant access to the service; its own authentication still applies.
+    The full service inventory remains protected by dashboard authentication.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    if service_name in {".", ".."} or not re.fullmatch(
+        r"[a-z0-9_.-]{1,128}", service_name
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail="Embedded route not available",
+            headers={"Cache-Control": "no-store"},
+        )
+    try:
+        services = [
+            service
+            for service in build_ui_services()
+            if service.get("config_key") in {"infinidysk", "nzbdav"}
+            and str(service.get("name") or "")
+            .replace(" ", "_")
+            .replace("/", "_")
+            .lower()
+            == service_name
+        ]
+        if len(services) != 1:
+            raise HTTPException(
+                status_code=404,
+                detail="Embedded route not available",
+                headers={"Cache-Control": "no-store"},
+            )
+        service = services[0]
+        return {
+            key: service[key]
+            for key in (
+                "name",
+                "config_key",
+                "runtime_generation",
+                "embedded_ui_protocol",
+            )
+            if key in service
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to identify embedded InfiniDysk routing")
+        raise HTTPException(
+            status_code=503,
+            detail="Embedded route not available",
+            headers={"Cache-Control": "no-store"},
+        )
+
+
 @config_router.get("/service-ui")
 async def get_service_ui_links(
     request: Request,
+    metadata_only: bool = False,
     logger=Depends(get_logger),
     current_user: str = Depends(get_optional_current_user),
 ):
     """Retrieve service UI links and generate Traefik configs dynamically."""
     try:
-        traefik_config_dir = get_traefik_config_dir()
-        services = ensure_ui_services_config(str(traefik_config_dir))
+        if metadata_only:
+            services = build_ui_services()
+        else:
+            traefik_config_dir = get_traefik_config_dir()
+            services = ensure_ui_services_config(str(traefik_config_dir))
         services = [_normalize_direct_url(service, request) for service in services]
         traefik_config_path = get_traefik_dynamic_config_dir() / "services.yaml"
 
-        logger.info("Updated Traefik configuration for service UIs.")
+        if not metadata_only:
+            logger.info("Updated Traefik configuration for service UIs.")
         return {
             "enabled": bool(CONFIG_MANAGER.config.get("traefik", {}).get("enabled")),
             "services": services,

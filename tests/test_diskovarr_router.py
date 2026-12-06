@@ -51,6 +51,15 @@ finally:
 from utils import diskovarr_settings as ds
 
 
+def _test_request(url="", api_key="", admin_password=""):
+    # Another test module swaps in a stub ``pydantic`` at import time, which can
+    # leave DiskovarrTestRequest without a constructor. The handler only reads
+    # these attributes, so pass a plain object instead.
+    return types.SimpleNamespace(
+        url=url, api_key=api_key, admin_password=admin_password
+    )
+
+
 class _Client:
     def __init__(self, admin_ok=True):
         self.admin_ok = admin_ok
@@ -69,7 +78,7 @@ class DiskovarrRouterTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as raised:
             (
                 router.test_diskovarr_connection(
-                    router.DiskovarrTestRequest(url="", api_key="k"), None
+                    _test_request(url="", api_key="k"), None
                 )
             )
         self.assertEqual(400, raised.exception.status_code)
@@ -77,7 +86,7 @@ class DiskovarrRouterTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as raised:
             (
                 router.test_diskovarr_connection(
-                    router.DiskovarrTestRequest(url="http://127.0.0.1:3232"), None
+                    _test_request(url="http://127.0.0.1:3232"), None
                 )
             )
         self.assertEqual(400, raised.exception.status_code)
@@ -85,7 +94,7 @@ class DiskovarrRouterTests(unittest.TestCase):
     def test_test_reports_version_and_admin_access(self):
         with patch.object(ds, "DiskovarrClient", return_value=_Client()):
             result = router.test_diskovarr_connection(
-                router.DiskovarrTestRequest(url="http://127.0.0.1:3232", api_key="k"),
+                _test_request(url="http://127.0.0.1:3232", api_key="k"),
                 None,
             )
         self.assertEqual({"ok": True, "version": "3.2.0", "admin_access": True}, result)
@@ -93,7 +102,7 @@ class DiskovarrRouterTests(unittest.TestCase):
     def test_test_flags_missing_admin_access_without_failing(self):
         with patch.object(ds, "DiskovarrClient", return_value=_Client(admin_ok=False)):
             result = router.test_diskovarr_connection(
-                router.DiskovarrTestRequest(url="http://127.0.0.1:3232", api_key="k"),
+                _test_request(url="http://127.0.0.1:3232", api_key="k"),
                 None,
             )
         self.assertTrue(result["ok"])
@@ -104,7 +113,7 @@ class DiskovarrRouterTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as raised:
             (
                 router.test_diskovarr_connection(
-                    router.DiskovarrTestRequest(url="ftp://x", api_key="k"), None
+                    _test_request(url="ftp://x", api_key="k"), None
                 )
             )
         self.assertEqual(400, raised.exception.status_code)

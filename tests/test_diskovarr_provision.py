@@ -267,9 +267,10 @@ class RivenSettingsDecypharrFallbackTests(unittest.TestCase):
                 "dumb": {},
             }
         )
-        with patch.dict(sys.modules, {"utils.config_loader": types.SimpleNamespace(CONFIG_MANAGER=stub_cm)}):
-            rs = importlib.reload(importlib.import_module("utils.riven_settings"))
-            keys = rs.parse_config_keys(stub_cm.config)
+        # parse_config_keys writes wait_for_dir into the config it is given, so
+        # no module reload is needed (a reload leaks stubs into other tests).
+        rs = importlib.import_module("utils.riven_settings")
+        keys = rs.parse_config_keys(stub_cm.config)
         self.assertEqual("/mnt/debrid/decypharr/__all__", keys["SYMLINK_RCLONE_PATH"])
         self.assertEqual("ad", keys["DOWNLOADERS_ALL_DEBRID_API_KEY"])
         self.assertIsNone(keys["DOWNLOADERS_TORBOX_API_KEY"])

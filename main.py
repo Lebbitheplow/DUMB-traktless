@@ -9,7 +9,9 @@ from utils.auto_update import Update
 from utils.dependencies import initialize_dependencies
 from utils.core_services import get_core_services, has_core_service
 from utils.dependency_map import build_conditional_dependency_map
+from utils.cli_debrid_runtime import cli_battery_is_embedded
 from utils.startup import (
+    frontend_entrypoint_exists,
     run_migration_aware_preinstall,
     start_control_plane_before_preinstall,
 )
@@ -269,12 +271,67 @@ def _apply_global_port_reservations(config_manager) -> None:
 
 
 def start_configured_process(config_obj, updater, key_name, exit_on_error=True):
+    if key_name == "cli_battery" and cli_battery_is_embedded(
+        config.get("cli_debrid", {}), config_obj
+    ):
+        logger.info(
+            "CLI Battery is embedded in the installed CLI Debrid; skipping its standalone process."
+        )
+        return True
+    if key_name in {"infinidysk", "postgres", "rclone"}:
+        from utils.infinidysk_v2_postgres import INFINIDYSK_V2_POSTGRES_MANAGER
+        from utils.infinidysk_migration_admission import v2_migration_owner
+
+        if INFINIDYSK_V2_POSTGRES_MANAGER.has_blocking_job():
+
+            def resume_service(service):
+                if not INFINIDYSK_V2_POSTGRES_MANAGER.resume_runtime_allowed(
+                    key_name, service
+                ):
+                    return False
+                name = service.get("process_name")
+                with v2_migration_owner("postgres"):
+                    from utils.infinidysk_migration_admission import (
+                        infinidysk_v2_jobs_active,
+                    )
+
+                    if infinidysk_v2_jobs_active():
+                        return False
+                    from utils.setup import configure_project
+
+                    valid, error = configure_project(updater.process_handler, name)
+                    if valid:
+                        valid, error = updater.process_handler.start_process(name)
+                if not valid:
+                    logger.error(
+                        "Native provider recovery startup for %s failed: %s",
+                        name,
+                        error,
+                    )
+                return bool(valid)
+
+            if isinstance(config_obj.get("instances"), dict):
+                return all(
+                    [
+                        resume_service(service)
+                        for service in config_obj["instances"].values()
+                        if isinstance(service, dict) and service.get("enabled")
+                    ]
+                )
+            return bool(config_obj.get("enabled") and resume_service(config_obj))
+
     all_started = True
     try:
         if "instances" in config_obj:
             any_enabled = False
             for name, instance in config_obj["instances"].items():
                 if instance.get("enabled"):
+                    from utils.infinidysk_v2_topology import suppress_rclone
+
+                    if key_name == "rclone" and suppress_rclone(
+                        config.get("infinidysk", {}), instance
+                    ):
+                        continue
                     process_name = instance.get("process_name", name)
                     auto = instance.get("auto_update", False)
                     success, error = updater.auto_update(process_name, auto)
@@ -599,15 +656,25 @@ def _collect_decypharr_mount_paths(decypharr_cfg: dict) -> list[str]:
 
 
 def _collect_mount_paths(config_manager) -> list[str]:
+    from utils.infinidysk_v2_topology import is_v2, selected_topology, suppress_rclone
+
     mount_paths = set()
+    infinidysk = config_manager.get("infinidysk", {}) or {}
     rclone_instances = config_manager.get("rclone", {}).get("instances", {}) or {}
     for instance in rclone_instances.values():
         if not isinstance(instance, dict) or not instance.get("enabled"):
+            continue
+        if suppress_rclone(infinidysk, instance):
             continue
         mount_dir = instance.get("mount_dir")
         mount_name = instance.get("mount_name")
         if mount_dir and mount_name:
             mount_paths.add(os.path.join(mount_dir, mount_name))
+
+    if infinidysk.get("enabled") and is_v2(infinidysk):
+        mount_paths.update(
+            item["path"] for item in selected_topology(infinidysk, rclone_instances)
+        )
 
     decypharr_cfg = config_manager.get("decypharr", {}) or {}
     mount_type = (decypharr_cfg.get("mount_type") or "").strip().lower()
@@ -787,11 +854,21 @@ def _collect_preinstall_targets(config_manager) -> list[tuple[str, str]]:
     for key, cfg in config_manager.config.items():
         if not isinstance(cfg, dict):
             continue
+        if key == "cli_battery" and cli_battery_is_embedded(
+            config_manager.get("cli_debrid", {}), cfg
+        ):
+            continue
         if key == "dumb":
             continue
         if "instances" in cfg and isinstance(cfg["instances"], dict):
             for inst_cfg in cfg["instances"].values():
                 if isinstance(inst_cfg, dict) and inst_cfg.get("enabled"):
+                    from utils.infinidysk_v2_topology import suppress_rclone
+
+                    if key == "rclone" and suppress_rclone(
+                        config_manager.get("infinidysk"), inst_cfg
+                    ):
+                        continue
                     process_name = inst_cfg.get("process_name")
                     if process_name:
                         targets.append((key, process_name))
@@ -943,6 +1020,10 @@ def _collect_expected_process_names(config_manager, keys):
             names.append(cfg["process_name"])
     for key in keys:
         cfg = config_manager.get(key, {}) or {}
+        if key == "cli_battery" and cli_battery_is_embedded(
+            config_manager.get("cli_debrid", {}), cfg
+        ):
+            continue
         if "instances" in cfg and isinstance(cfg.get("instances"), dict):
             for instance in cfg["instances"].values():
                 if (
@@ -950,10 +1031,207 @@ def _collect_expected_process_names(config_manager, keys):
                     and instance.get("enabled")
                     and instance.get("process_name")
                 ):
+                    from utils.infinidysk_v2_topology import suppress_rclone
+
+                    if key == "rclone" and suppress_rclone(
+                        config_manager.get("infinidysk", {}), instance
+                    ):
+                        continue
                     names.append(instance["process_name"])
         elif cfg.get("enabled") and cfg.get("process_name"):
             names.append(cfg["process_name"])
     return names
+
+
+def _repair_boot_controller_state(config_manager):
+    """Repair only known private controller trees before any app migration."""
+    config_path = getattr(config_manager, "file_path", "/config/dumb_config.json")
+    config_root = os.path.dirname(os.path.abspath(config_path))
+    managed_uid, managed_gid = config_manager.get("puid"), config_manager.get("pgid")
+    if any(type(value) is not int or value < 0 for value in (managed_uid, managed_gid)):
+        return "Private controller state requires valid configured service UID/GID before recovery can continue."
+    installation_error = None
+    for name in sorted(user_management.PRIVATE_CONTROLLER_CONFIG_ENTRIES):
+        directory = os.path.join(config_root, name)
+        if not os.path.lexists(directory):
+            continue
+        success, error = user_management._repair_private_controller_tree(
+            directory, os.geteuid(), os.getegid(), managed_uid, managed_gid
+        )
+        if not success:
+            reason = error or "Private controller state ownership requires review."
+            if name == "installation-backups":
+                # A retained lease may be unreadable. Only this controller tree
+                # owns installation-wide recovery and must hold all consumers.
+                installation_error = reason
+            else:
+                # Setup and storage-registry state have their own strict API
+                # readers. Do not turn an unavailable optional tool into a
+                # global recovery mode, and still inspect installation state.
+                logger.error(
+                    "Private optional controller state %s is unavailable: %s",
+                    name,
+                    reason,
+                )
+                if name == "backup-storage":
+                    from utils.backup_storage import get_backup_storage
+
+                    get_backup_storage(config_manager).boot_error = reason
+    return installation_error
+
+
+def _initialize_installation_recovery(config_manager, process_handler):
+    """Decide the boot branch before normal initialization can change appdata."""
+    from utils.installation_backup import (
+        get_installation_backup_manager,
+        installation_backup_blocker,
+    )
+
+    controller = get_installation_backup_manager(config_manager, process_handler)
+    try:
+        error = _repair_boot_controller_state(config_manager)
+        if error:
+            controller.boot_error = error
+            logger.error("%s", error)
+        else:
+            controller.initialize_controller()
+    except Exception as error:
+        # Recovery details and configuration values must not escape through logs.
+        controller.boot_error = (
+            "Installation recovery state could not be initialized. Preserve private "
+            "state, review controller permissions and DUMB logs, then restart."
+        )
+        logger.error(
+            "Installation recovery initialization failed (error_type=%s).",
+            type(error).__name__,
+        )
+    hold = installation_backup_blocker()
+    if hold:
+        # Completing a recovery API action must not silently enable normal
+        # mutations in a process that never initialized the normal workers.
+        controller.boot_error = (
+            controller.boot_error
+            or "This controller started in installation recovery mode."
+        ) + " Complete recovery, then restart DUMB before normal services resume."
+    return controller, hold
+
+
+def _major_migration_recovery_reason():
+    """Inspect major-job recovery before account/alias setup can touch appdata."""
+    try:
+        from utils.infinidysk_migration_admission import (
+            infinidysk_major_recovery_pending,
+        )
+
+        if infinidysk_major_recovery_pending():
+            from utils.infinidysk_v2_migration import INFINIDYSK_V2_MIGRATION_MANAGER
+
+            if (
+                INFINIDYSK_V2_MIGRATION_MANAGER.has_prepared_job() is True
+                and INFINIDYSK_V2_MIGRATION_MANAGER.has_recovery_pending_job() is False
+            ):
+                return {
+                    "maintenance_kind": "infinidysk_prepared",
+                    "message": "InfiniDysk 2 is prepared and waiting for your decision. Open its migration panel to activate the prepared installation or restore v1. Applications stay paused until you choose.",
+                }
+            return (
+                "An interrupted InfiniDysk major migration needs review. Preserve "
+                "the retained data, archive and job state. Use the job's offered "
+                "recovery controls; an exposed generation 2 target may contain "
+                "new writes and must not be automatically replaced with v1."
+            )
+    except Exception as error:
+        logger.error(
+            "InfiniDysk major recovery state could not be inspected (error_type=%s).",
+            type(error).__name__,
+        )
+        return "InfiniDysk major recovery state is unavailable; review private job ownership before normal startup."
+    return None
+
+
+def _start_recovery_control_plane(
+    process_handler,
+    config_manager,
+    reason,
+    *,
+    label="Installation recovery",
+    maintenance_kind=None,
+):
+    """Serve recovery using installed artifacts; never install or configure apps."""
+    dumb_config = config_manager.get("dumb", {}) or {}
+    api_config = dumb_config.get("api_service", {}) or {}
+    frontend_config = dumb_config.get("frontend", {}) or {}
+    expected = []
+    failures = {} if maintenance_kind == "infinidysk_prepared" else {label: reason}
+    if api_config.get("enabled"):
+        api_name = api_config.get("process_name") or "DUMB API"
+        expected.append(api_name)
+        try:
+            start_fastapi_process()
+            process_handler.register_external_process(api_name, os.getpid())
+        except Exception as error:
+            failures[api_name] = "Recovery API could not start; review DUMB logs."
+            logger.error(
+                "Recovery API startup failed (error_type=%s).", type(error).__name__
+            )
+    else:
+        failures["DUMB API"] = (
+            "The recovery API is disabled in the saved configuration."
+        )
+    if frontend_config.get("enabled"):
+        frontend_name = frontend_config.get("process_name") or "DUMB Frontend"
+        expected.append(frontend_name)
+        if not frontend_entrypoint_exists(frontend_config):
+            failures[frontend_name] = (
+                "Installed frontend artifacts are missing. Recovery does not install "
+                "or rebuild applications; use the authenticated recovery API."
+            )
+        elif any(
+            frontend_config.get(key)
+            for key in (
+                "wait_for_dir",
+                "wait_for_mounts",
+                "wait_for_tcp",
+                "wait_for_url",
+            )
+        ):
+            failures[frontend_name] = (
+                "The installed frontend has consumer readiness dependencies. Recovery "
+                "does not start those consumers; use the authenticated recovery API."
+            )
+        else:
+            # start_process normally calls setup_project. Only this existing
+            # frontend is marked prepared; saved update/source selectors stay intact.
+            with process_handler.setup_tracker_lock:
+                process_handler.setup_tracker.add(frontend_name)
+            success, _error = process_handler.start_process(
+                frontend_name,
+                config_dir=frontend_config.get("config_dir"),
+                command=frontend_config.get("command"),
+                suppress_logging=frontend_config.get("suppress_logging", False),
+                env=frontend_config.get("env"),
+            )
+            if not success:
+                failures[frontend_name] = (
+                    "Installed recovery frontend could not start; review DUMB logs."
+                )
+    else:
+        failures["DUMB Frontend"] = (
+            "The recovery frontend is disabled in the saved configuration."
+        )
+    process_handler.set_startup_expected_services(expected)
+    if maintenance_kind == "infinidysk_prepared":
+        process_handler.set_recovery_required(
+            failures, maintenance_kind=maintenance_kind
+        )
+    else:
+        process_handler.set_recovery_required(failures)
+    logger.warning(
+        "%s requires attention. Only the configured API and installed frontend "
+        "are started. Complete recovery, then restart DUMB; normal services and "
+        "background workers remain paused.",
+        label,
+    )
 
 
 def main():
@@ -964,6 +1242,11 @@ def main():
     metrics_manager = ConnectionManager()
     status_manager = ConnectionManager()
 
+    installation_backups, recovery_hold = _initialize_installation_recovery(
+        config, process_handler
+    )
+    major_recovery = None if recovery_hold else _major_migration_recovery_reason()
+    recovery_hold = recovery_hold or major_recovery
     initialize_dependencies(
         process_handler=process_handler,
         updater=updater,
@@ -971,7 +1254,32 @@ def main():
         metrics_manager=metrics_manager,
         status_manager=status_manager,
         logger=logger,
+        recovery_only=bool(recovery_hold),
     )
+    if recovery_hold:
+        if major_recovery:
+            _start_recovery_control_plane(
+                process_handler,
+                config,
+                (
+                    major_recovery["message"]
+                    if isinstance(major_recovery, dict)
+                    else major_recovery
+                ),
+                label="InfiniDysk migration recovery",
+                **(
+                    {"maintenance_kind": major_recovery["maintenance_kind"]}
+                    if isinstance(major_recovery, dict)
+                    else {}
+                ),
+            )
+        else:
+            _start_recovery_control_plane(
+                process_handler, config, installation_backups.boot_error
+            )
+        threading.Event().wait()
+        return
+
     process_handler.start_auto_restart_monitor()
     process_handler.set_startup_phase("initializing")
 
@@ -980,6 +1288,8 @@ def main():
     except Exception as e:
         logger.error(f"An error occurred while creating system user: {e}")
         process_handler.shutdown(exit_code=1)
+
+    installation_backups.start_scheduler()
 
     if ensure_metrics_postgres_config(config):
         config.save_config()
@@ -1022,6 +1332,8 @@ def main():
             get_metrics_history_manager,
         )
 
+        from utils.installation_backup import installation_persistence_work
+
         collector = get_metrics_collector()
         history_manager = get_metrics_history_manager()
         while True:
@@ -1037,10 +1349,14 @@ def main():
                 interval = max(0.5, interval)
 
                 if enabled:
-                    snapshot = collector.snapshot(
-                        database_details=False, database_refresh=True
-                    )
-                    history_manager.write(snapshot)
+                    with installation_persistence_work(
+                        "Metrics history persistence"
+                    ) as admitted:
+                        if admitted:
+                            snapshot = collector.snapshot(
+                                database_details=False, database_refresh=True
+                            )
+                            history_manager.write(snapshot)
             except Exception as e:
                 logger.error(f"Metrics history worker error: {e}")
             time.sleep(interval)
@@ -1079,6 +1395,7 @@ def main():
             "pulsarr",
             "maintainerr",
             "aiostreams",
+            "audiobookshelf",
             "mediastorm",
             "cloudflared",
         ]
@@ -1129,6 +1446,15 @@ def main():
                     process_name, f"Startup readiness failed: {reason}"
                 )
         else:
+            # A migration requiring a controller restart keeps its fixed
+            # preparation release until all startup readiness checks pass.
+            try:
+                updater.release_completed_native_migration()
+            except Exception:
+                logger.warning(
+                    "Native InfiniDysk update selection still needs review after startup.",
+                    exc_info=True,
+                )
             logger.info(
                 "DUMB startup is ready after %.1f seconds.",
                 startup_status["completed_at"] - startup_status["started_at"],

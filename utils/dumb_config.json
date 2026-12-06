@@ -362,7 +362,7 @@
     "enabled": false,
     "process_name": "CLI Debrid",
     "repo_owner": "godver3",
-    "repo_name": "cli_debrid",
+    "repo_name": "clyde",
     "release_version_enabled": false,
     "release_version": "v0.6.07",
     "commit_sha": "",
@@ -403,7 +403,11 @@
       "USER_LOGS": "/cli_debrid/data/logs/",
       "USER_DB_CONTENT": "/cli_debrid/data/db_content/",
       "CLI_DEBRID_PORT": "{port}"
-    }
+    },
+    "backup_destination_id": "",
+    "battery_mode": "auto",
+    "mount_backend": "auto",
+    "use_phalanx_db": false
   },
   "cli_battery": {
     "enabled": false,
@@ -468,11 +472,17 @@
     "env": {},
     "mount_type": "dfs",
     "mount_path": "/mnt/debrid/decypharr",
-    "api_keys": {}
+    "api_keys": {},
+    "backup_destination_id": ""
   },
   "infinidysk": {
     "enabled": false,
     "process_name": "InfiniDysk",
+    "runtime_generation": "1",
+    "mount_backend": "rclone",
+    "mount_path": "/mnt/debrid/infinidysk",
+    "v2_runtime_dir": "/opt/infinidysk-v2",
+    "v2_data_dir": "",
     "repo_owner": "infinidysk",
     "repo_name": "infinidysk",
     "release_version_enabled": false,
@@ -511,7 +521,8 @@
     "webdav_password": "",
     "env": {
       "SERVICE_PROVIDER": "{\"name\":\"DUMB\",\"url\":\"https://dumbarr.com\",\"disabledFeatures\":[]}"
-    }
+    },
+    "backup_destination_id": ""
   },
   "emby": {
     "enabled": false,
@@ -959,7 +970,8 @@
           "NEUTARR_PORT": "{port}"
         }
       }
-    }
+    },
+    "arr_instances": null
   },
   "seerr_sync": {
     "enabled": false,
@@ -1037,7 +1049,8 @@
           "PYTHONPATH": "/profilarr/default/backend"
         }
       }
-    }
+    },
+    "arr_instances": null
   },
   "seerr": {
     "instances": {
@@ -1162,7 +1175,8 @@
         "config_file": "/prowlarr/default/config.xml",
         "log_file": "/prowlarr/default/logs/prowlarr.txt",
         "command": [],
-        "env": {}
+        "env": {},
+        "arr_instances": null
       }
     }
   },
@@ -1241,7 +1255,14 @@
     "config_file": "/riven/backend/data/settings.json",
     "log_file": "/log/riven_backend.log",
     "env": {},
-    "wait_for_dir": ""
+    "wait_for_dir": "",
+    "backup_destination_id": "",
+    "api_keys": {
+      "realdebrid": "",
+      "alldebrid": "",
+      "debridlink": "",
+      "torbox": ""
+    }
   },
   "riven_frontend": {
     "enabled": false,
@@ -1344,6 +1365,7 @@
   "whisparr": {
     "instances": {
       "Default": {
+        "whisparr_version": "",
         "enabled": false,
         "core_service": "",
         "use_neutarr": false,
@@ -1369,7 +1391,47 @@
         "config_file": "/whisparr/default/config.xml",
         "log_file": "/whisparr/default/logs/whisparr.txt",
         "command": [],
-        "env": {}
+        "env": {},
+        "whisparr_profiles": {
+          "v2": {
+            "initialized": false,
+            "config_dir": "",
+            "config_file": "",
+            "log_file": "",
+            "install_dir": "",
+            "command": [],
+            "release_version_enabled": false,
+            "release_version": "latest",
+            "pinned_version": "",
+            "branch": "",
+            "branch_enabled": false,
+            "commit_sha": "",
+            "repo_owner": "Whisparr",
+            "repo_name": "Whisparr",
+            "source_config_dir": ""
+          },
+          "v3": {
+            "initialized": false,
+            "config_dir": "",
+            "config_file": "",
+            "log_file": "",
+            "install_dir": "",
+            "command": [],
+            "release_version_enabled": false,
+            "release_version": "latest",
+            "pinned_version": "",
+            "branch": "",
+            "branch_enabled": false,
+            "commit_sha": "",
+            "repo_owner": "Whisparr",
+            "repo_name": "Whisparr-Eros",
+            "source_config_dir": ""
+          }
+        },
+        "install_dir": "",
+        "branch": "",
+        "branch_enabled": false,
+        "commit_sha": ""
       }
     }
   },
@@ -1453,5 +1515,56 @@
         "api_key": ""
       }
     }
+  },
+  "backup_storage": {
+    "default_destination_id": "",
+    "profiles": {}
+  },
+  "audiobookshelf": {
+    "enabled": false,
+    "process_name": "Audiobookshelf",
+    "repo_owner": "advplyr",
+    "repo_name": "audiobookshelf",
+    "release_version_enabled": false,
+    "release_version": "latest",
+    "commit_sha": "",
+    "branch_enabled": false,
+    "branch": "master",
+    "suppress_logging": false,
+    "log_level": "INFO",
+    "port": 13378,
+    "auto_update": false,
+    "auto_update_mode": "install",
+    "auto_update_interval": 24,
+    "auto_update_start_time": "04:00",
+    "runtime_dir": "/opt/audiobookshelf",
+    "config_dir": "/audiobookshelf/config",
+    "metadata_dir": "/audiobookshelf/metadata",
+    "log_file": "/log/audiobookshelf.log",
+    "command": [
+      "node",
+      "/opt/audiobookshelf/dist-server/index.js"
+    ],
+    "env": {
+      "NODE_ENV": "production",
+      "HOST": "0.0.0.0",
+      "PORT": "13378",
+      "CONFIG_PATH": "/audiobookshelf/config",
+      "METADATA_PATH": "/audiobookshelf/metadata",
+      "ROUTER_BASE_PATH": "/audiobookshelf",
+      "ALLOW_IFRAME": "1",
+      "SKIP_BINARIES_CHECK": "1",
+      "FFMPEG_PATH": "/usr/bin/ffmpeg",
+      "FFPROBE_PATH": "/usr/bin/ffprobe"
+    }
+  },
+  "installation_backup": {
+    "enabled": false,
+    "destination_id": "",
+    "interval_hours": 24,
+    "keep_last": 7,
+    "compression": "none",
+    "scope": "installation",
+    "service_ids": []
   }
 }

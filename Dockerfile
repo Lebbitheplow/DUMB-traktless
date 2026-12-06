@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 ARG RCLONE_TAG=latest
-ARG GO_VERSION=1.26.5
+ARG GO_VERSION=1.27.2
 ARG DUMB_DOCS_REF=master
 
 FROM golang:${GO_VERSION}-bookworm AS go-runtime
@@ -14,8 +14,8 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0-noble AS dotnet-sdk
 FROM ubuntu:26.04 AS base
 
 ARG APT_REFRESH=manual
-ARG NPM_VERSION=12.0.1
-ARG PNPM_VERSION=10.34.5
+ARG NPM_VERSION=12.2.0
+ARG PNPM_VERSION=10.34.6
 
 # ---- Environment ---------------------------------------------------------------------------------------------------------------------------------
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -61,8 +61,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       fuse3 libfuse-dev ffmpeg mesa-va-drivers mesa-vulkan-drivers openssl unzip pkg-config \
       libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev libpixman-1-dev librsvg2-dev \
       postgresql-client-16 postgresql-16 postgresql-contrib-16 pgagent \
-      htop bash && \
+      htop bash tini gpgv && \
     test -f /usr/include/fuse/fuse.h && \
+    # Native mounts run as the configured user and are shared with media apps.
+    printf '\nuser_allow_other\n' >> /etc/fuse.conf && \
     # Python convenience + locale
     locale-gen en_US.UTF-8 && \
     update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1 && \
@@ -78,7 +80,9 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get purge -y software-properties-common gnupg2 lsb-release && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/* && \
-    go version && dotnet --info >/dev/null && node --version && npm --version && pnpm --version
+    go version && dotnet --info >/dev/null && node --version && \
+    node -e "const version = process.versions.node; const match = /^24\.(\d+)\.\d+$/.exec(version); if (!match || Number(match[1]) < 15) { console.error('DUMB requires Node.js >=24.15.0 <25; found ' + process.version); process.exit(1); }" && \
+    npm --version && pnpm --version
 
 # Keep login shells and setup subprocesses on a UTF-8 locale. PostgreSQL
 # initialization also pins its locale and encoding explicitly below.
@@ -93,27 +97,33 @@ RUN echo "export PATH=/usr/lib/postgresql/16/bin:\$PATH" >> /root/.bashrc
 # Stage 1: pgadmin-builder
 ####################################################################################################################################################
 FROM base AS pgadmin-builder
-ARG PGADMIN_VERSION=9.17
+COPY scripts/prepare_pgadmin_assets.py /tmp/pgadmin-build/scripts/prepare_pgadmin_assets.py
+COPY utils/__init__.py utils/artifact_verification.py /tmp/pgadmin-build/utils/
+COPY utils/signing_keys/pgadmin.asc /tmp/pgadmin-build/utils/signing_keys/pgadmin.asc
+ARG PGADMIN_VERSION=9.19
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=shared \
     python3.11 -m venv /pgadmin/venv && \
     /pgadmin/venv/bin/python -m pip install --upgrade pip setuptools wheel && \
     /pgadmin/venv/bin/python -m pip install "pgadmin4==${PGADMIN_VERSION}" && \
-    # Recent pgAdmin releases pin setuptools to either 82.x or 83.x on
-    # Python >3.9. Setuptools 83 contains the CVE-2026-59890 fix and remains
-    # runtime-compatible. Normalize the installed package metadata to the
-    # bounded secured range before upgrading so pip check remains meaningful.
+    # Preserve pgAdmin 9.18's setuptools 84.x requirement. Older pgAdmin
+    # overrides pin 82.x or 83.x; normalize only those legacy requirements
+    # to the secured 83.x range containing the CVE-2026-59890 fix.
     PGADMIN_METADATA="$(find /pgadmin/venv/lib/python3.11/site-packages \
       -path '*/pgadmin4-*.dist-info/METADATA' -print -quit)" && \
     test -n "${PGADMIN_METADATA}" && \
     sed -E -i 's/setuptools==(82|83)\.\*/setuptools>=83,<84/' "${PGADMIN_METADATA}" && \
-    grep -q 'Requires-Dist: setuptools>=83,<84; python_version > "3.9"' "${PGADMIN_METADATA}" && \
+    PGADMIN_SETUPTOOLS_SPEC=$(sed -n \
+      's/^Requires-Dist: \(setuptools[^;]*\); python_version > "3.9"$/\1/p' \
+      "${PGADMIN_METADATA}") && \
+    test -n "${PGADMIN_SETUPTOOLS_SPEC}" && \
     /pgadmin/venv/bin/python -m pip install --upgrade --no-deps \
-      "setuptools>=83,<84" && \
+      "${PGADMIN_SETUPTOOLS_SPEC}" "setuptools>=83" && \
     /pgadmin/venv/bin/python -m pip check && \
     /pgadmin/venv/bin/python -c \
-      'import importlib.metadata, pgadmin4; assert importlib.metadata.version("setuptools").startswith("83.")' && \
+      'import importlib.metadata, pgadmin4; assert int(importlib.metadata.version("setuptools").split(".")[0]) >= 83' && \
     find /pgadmin/venv/lib/python3.11/site-packages -type d \
-      \( -name tests -o -name test \) -prune -exec rm -rf '{}' +
+      \( -name tests -o -name test \) -prune -exec rm -rf '{}' + && \
+    PYTHONPATH=/tmp/pgadmin-build /pgadmin/venv/bin/python -m scripts.prepare_pgadmin_assets
 
 ####################################################################################################################################################
 # Stage 2: systemstats-builder
@@ -170,14 +180,22 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=shared \
 # Stage 4: dumb-frontend-builder
 ####################################################################################################################################################
 FROM base AS dumb-frontend-builder
-ARG DUMB_FRONTEND_TAG
-# Override these to build the dashboard from a fork or branch instead of an
-# upstream release, e.g. DUMB_FRONTEND_REPO=Lebbitheplow/dmbdb
-# DUMB_FRONTEND_REF=refs/heads/traktless.
+# Override DUMB_FRONTEND_REPO to build the dashboard from a fork, e.g.
+# DUMB_FRONTEND_REPO=Lebbitheplow/dmbdb with DUMB_FRONTEND_SOURCE_KIND=branch,
+# DUMB_FRONTEND_REF=traktless and DUMB_FRONTEND_SHA=<resolved branch head>.
 ARG DUMB_FRONTEND_REPO=nicocapalbo/dmbdb
-ARG DUMB_FRONTEND_REF=refs/tags/${DUMB_FRONTEND_TAG}
-RUN curl -L https://github.com/${DUMB_FRONTEND_REPO}/archive/${DUMB_FRONTEND_REF}.zip -o dumb-frontend.zip && \
-    unzip dumb-frontend.zip && mkdir -p /dumb/frontend && mv dmbdb*/* /dumb/frontend && rm dumb-frontend.zip
+ARG DUMB_FRONTEND_SOURCE_KIND
+ARG DUMB_FRONTEND_REF
+ARG DUMB_FRONTEND_SHA
+ARG DUMB_FRONTEND_PACKAGE_VERSION
+COPY utils/frontend_source.py /tmp/frontend_source.py
+RUN python3 -c 'import os,re; assert re.fullmatch(r"[0-9a-f]{40}", os.environ.get("DUMB_FRONTEND_SHA", "")), "A resolved full frontend SHA is required"' && \
+    curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+      "https://github.com/${DUMB_FRONTEND_REPO}/archive/${DUMB_FRONTEND_SHA}.zip" -o /tmp/dumb-frontend.zip && \
+    mkdir -p /tmp/dumb-frontend-source /dumb/frontend && \
+    unzip -q /tmp/dumb-frontend.zip -d /tmp/dumb-frontend-source && \
+    cp -a "/tmp/dumb-frontend-source/${DUMB_FRONTEND_REPO#*/}-${DUMB_FRONTEND_SHA}/." /dumb/frontend/ && \
+    rm -rf /tmp/dumb-frontend.zip /tmp/dumb-frontend-source
 WORKDIR /dumb/frontend
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
     cpu_count="$(nproc)" && \
@@ -193,8 +211,9 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
       'fetch-retries=10' \
       'fetch-retry-factor=3' \
       'fetch-retry-mintimeout=15000' > /dumb/frontend/.npmrc && \
-    pnpm install --reporter=verbose && \
-    pnpm run build --log-level verbose && \
+    pnpm --config.manage-package-manager-versions=true install --frozen-lockfile --reporter=verbose && \
+    pnpm --config.manage-package-manager-versions=true run build --log-level verbose && \
+    PYTHONPATH=/tmp python3 -c 'import os; from frontend_source import write_frontend_source; write_frontend_source("/dumb/frontend", {"repository":os.environ["DUMB_FRONTEND_REPO"], "source_kind":os.environ["DUMB_FRONTEND_SOURCE_KIND"], "requested_ref":os.environ["DUMB_FRONTEND_REF"], "commit_sha":os.environ["DUMB_FRONTEND_SHA"], "package_version":os.environ["DUMB_FRONTEND_PACKAGE_VERSION"]})' && \
     rm -rf node_modules .nuxt node-compile-cache .pnpm-store
 
 ####################################################################################################################################################
@@ -202,8 +221,11 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
 ####################################################################################################################################################
 FROM base AS cli_debrid-builder
 ARG CLI_DEBRID_TAG
-RUN curl -L https://github.com/godver3/cli_debrid/archive/refs/tags/${CLI_DEBRID_TAG}.zip -o cli_debrid.zip && \
-    unzip cli_debrid.zip && mkdir -p /cli_debrid && mv cli_debrid-*/* /cli_debrid && rm -rf cli_debrid.zip cli_debrid-*/*
+COPY scripts/extract_cli_source.py /tmp/extract_cli_source.py
+RUN test -n "${CLI_DEBRID_TAG}" && \
+    curl -fL --retry 3 "https://github.com/godver3/clyde/archive/refs/tags/${CLI_DEBRID_TAG}.zip" -o /tmp/cli-source.zip && \
+    python3.11 /tmp/extract_cli_source.py /tmp/cli-source.zip /cli_debrid && \
+    rm /tmp/cli-source.zip /tmp/extract_cli_source.py
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=shared \
     python3.11 -m venv /cli_debrid/venv && \
     /cli_debrid/venv/bin/python -m pip install --upgrade pip setuptools wheel && \
@@ -217,6 +239,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=shared \
       "Pillow>=12.2.0" \
       "protobuf>=5.29.6,<6" \
       "requests>=2.33.0" \
+      "supervisor==4.3.0" \
       "urllib3>=2.7.0" \
       "Werkzeug>=3.0.6" && \
     # nyaapy 0.7 caps lxml below 6, but its HTML parsing remains compatible.
@@ -234,12 +257,18 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=shared \
     find /cli_debrid/venv/lib/python3.11/site-packages -type d \
       \( -name tests -o -name test \) -prune -exec rm -rf '{}' + && \
     rm -rf /cli_debrid/tests /cli_debrid/windows_build.spec /cli_debrid/windows_wrapper.py
+RUN --mount=type=cache,target=/go/pkg/mod,sharing=shared \
+    --mount=type=cache,target=/root/.cache/go-build,sharing=shared \
+    if [ -f /cli_debrid/engine/go.mod ]; then \
+      mkdir -p /cli_debrid/bin && cd /cli_debrid/engine && \
+      CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /cli_debrid/bin/clid-engine ./cmd/clid-engine; \
+    fi
 
 ####################################################################################################################################################
 # Stage 6: requirements-builder
 ####################################################################################################################################################
 FROM base AS poetry-builder
-ARG POETRY_VERSION=2.4.1
+ARG POETRY_VERSION=2.5.1
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=shared \
     python3.11 -m venv /opt/poetry && \
     /opt/poetry/bin/python -m pip install --upgrade pip setuptools wheel && \
@@ -251,9 +280,13 @@ COPY --from=poetry-builder /opt/poetry /opt/poetry
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=shared \
     python3.11 -m venv /venv && \
     /venv/bin/python -m pip install --upgrade pip setuptools wheel && \
-    VIRTUAL_ENV=/venv /opt/poetry/bin/poetry install --only main --no-root --no-interaction && \
+    # A concurrent pip uninstall can import a native codec before its wheel is fully written.
+    VIRTUAL_ENV=/venv POETRY_INSTALLER_PARALLEL=false \
+      /opt/poetry/bin/poetry install --only main --no-root --no-interaction && \
+    /venv/bin/python -c 'from backports import zstd; assert zstd.decompress(zstd.compress(b"installation-codec-check")) == b"installation-codec-check"' && \
     # Ensure working crypto stack in /venv so PyJWT never falls back to broken system bindings.
     /venv/bin/python -m pip install --upgrade --force-reinstall "cffi>=1.16,<3.0" "cryptography>=50.0.0,<51.0.0" && \
+    /venv/bin/python -m pip check && \
     find /venv/lib/python3.11/site-packages -type d \
       \( -name tests -o -name test \) -prune -exec rm -rf '{}' + && \
     rm -rf /opt/poetry
@@ -286,12 +319,36 @@ FROM rclone/rclone:${RCLONE_TAG} AS rclone-binary
 FROM base AS final-stage
 ARG TARGETARCH
 ARG DEV_VERSION
+ARG DUMB_API_VERSION
 ARG ZURG_REF=main
+ARG DUMB_FRONTEND_REPO=nicocapalbo/dmbdb
+ARG DUMB_FRONTEND_SOURCE_KIND
+ARG DUMB_FRONTEND_REF
+ARG DUMB_FRONTEND_SHA
+ARG DUMB_FRONTEND_PACKAGE_VERSION
 LABEL name="DUMB" \
       description="All-in-one Docker media automation platform for Debrid and Usenet workflows" \
       url="https://github.com/I-am-PUID-0/DUMB" \
       maintainer="I-am-PUID-0" \
-      org.opencontainers.image.licenses="GPL-3.0-only"
+      org.opencontainers.image.licenses="GPL-3.0-only" \
+      io.github.dumb.frontend.repository="${DUMB_FRONTEND_REPO}" \
+      io.github.dumb.frontend.source-kind="${DUMB_FRONTEND_SOURCE_KIND}" \
+      io.github.dumb.frontend.requested-ref="${DUMB_FRONTEND_REF}" \
+      io.github.dumb.frontend.revision="${DUMB_FRONTEND_SHA}" \
+      io.github.dumb.frontend.package-version="${DUMB_FRONTEND_PACKAGE_VERSION}"
+
+# Intel OpenCL is an image dependency, not a per-start installation. Ubuntu
+# publishes these GPU runtimes only for amd64. The legacy package is explicit:
+# --no-install-recommends must not silently omit older supported Intel GPUs.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+      apt-get -o Acquire::Retries=5 -o Acquire::https::Timeout=30 -o APT::Update::Error-Mode=any update && \
+      apt-get install -y --no-install-recommends \
+        ocl-icd-libopencl1 clinfo intel-opencl-icd intel-opencl-icd-legacy && \
+      dpkg-query -W -f='${Package} ${Version}\n' \
+        ocl-icd-libopencl1 clinfo intel-opencl-icd intel-opencl-icd-legacy && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
 
 # Copy artifacts from builder stages ---------------------------------------------------------------------------------------------------------------
 COPY --from=requirements-builder /venv /venv
@@ -318,6 +375,12 @@ RUN sed -i 's/^on_library_update: sh plex_update.sh.*$/# &/' /zurg/config.yml
 # Project code
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/dumb/
 COPY . /./
+# A dev build derives this once from its stable baseline and requested source.
+# The SDK and its dependencies are not installed in the runtime image.
+RUN if [ -n "$DUMB_API_VERSION" ]; then \
+      python3 /scripts/sync_dev_version.py --root / --stamp-image --version "$DUMB_API_VERSION"; \
+    fi
+
 
 ENV XDG_CONFIG_HOME=/config \
     TERM=xterm \
@@ -329,4 +392,5 @@ ENV PATH="/venv/bin:$PATH"
 WORKDIR /
 
 HEALTHCHECK --interval=60s --timeout=10s CMD ["python", "/healthcheck.py"]
-ENTRYPOINT ["python", "/main.py"]
+# Keep orphan reaping separate from Python-owned service/helper waits.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "python", "/main.py"]

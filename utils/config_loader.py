@@ -4,6 +4,7 @@ from jsonschema import validate, ValidationError
 from dotenv import load_dotenv, find_dotenv
 from collections import OrderedDict
 from utils.release_selection import normalize_release_selectors
+from utils.infinidysk_release_controls import normalize_config
 from utils.runtime_paths import default_config_file, default_schema_file
 from utils.service_identity import INFINIDYSK_KEY, INFINIDYSK_LEGACY_KEY
 
@@ -120,10 +121,11 @@ class ConfigManager:
     def _canonicalize_runtime_config(self, config):
         mapped = self._map_infinidysk_identity(config, INFINIDYSK_KEY)
         mapped = self._map_infinidysk_tokens(mapped, INFINIDYSK_KEY)
-        return normalize_release_selectors(mapped)
+        return normalize_release_selectors(normalize_config(mapped))
 
     def _serialize_config_for_disk(self, config):
         serialized = copy.deepcopy(config)
+        normalize_config(serialized)
         normalize_release_selectors(serialized)
         if self._legacy_infinidysk_identity:
             serialized = self._map_infinidysk_tokens(serialized, INFINIDYSK_LEGACY_KEY)
@@ -268,6 +270,19 @@ class ConfigManager:
             bazarr_config_migrated = False
             mediastorm_process_name_migrated = False
             nzbdav_repository_migrated = False
+            clyde_repository_migrated = False
+
+            # GitHub renamed the same repository. Keep all runtime identities,
+            # release selectors and native data intact; custom forks stay put.
+            cli_cfg = existing_config.get("cli_debrid")
+            if (
+                isinstance(cli_cfg, dict)
+                and str(cli_cfg.get("repo_owner") or "").strip().casefold() == "godver3"
+                and str(cli_cfg.get("repo_name") or "").strip().casefold()
+                == "cli_debrid"
+            ):
+                cli_cfg["repo_name"] = "clyde"
+                clyde_repository_migrated = True
 
             # Bazarr treats --config as its data root and stores the YAML file
             # in a nested config directory. Correct DUMB's former default so
@@ -358,6 +373,7 @@ class ConfigManager:
                 or bazarr_config_migrated
                 or mediastorm_process_name_migrated
                 or nzbdav_repository_migrated
+                or clyde_repository_migrated
             ):
                 backup_path = self.file_path + ".bak"
                 shutil.copyfile(self.file_path, backup_path)
@@ -425,6 +441,9 @@ class ConfigManager:
     def _merge_with_env(self, config, prefix=None):
         for key, value in config.items():
             current_keys = prefix + [key] if prefix else [key]
+            if key == "whisparr_profiles" and current_keys[0] == "whisparr":
+                # Saved libraries are controller state, not environment overrides.
+                continue
 
             if isinstance(value, dict):
                 config[key] = self._merge_with_env(value, current_keys)
@@ -530,6 +549,7 @@ class ConfigManager:
                         ConfigManager.fix_null_strings(inst, template_schema)
 
     def save_config(self, process_name=None):
+        normalize_config(self.config)
         if process_name:
             section_config = find_service_config(self.config, process_name)
             if not section_config:

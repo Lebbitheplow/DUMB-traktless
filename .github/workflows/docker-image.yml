@@ -4,6 +4,21 @@ env:
   DUMB_BUILDKIT_ENDPOINT: tcp://dumb-buildkitd:1234
 on:
   workflow_dispatch:
+    inputs:
+      frontend_source:
+        description: Frontend source
+        type: choice
+        required: true
+        default: Latest release
+        options:
+          - Latest release
+          - dmbdb dev
+          - Exact commit
+      frontend_commit:
+        description: Frontend commit SHA (Exact commit only)
+        type: string
+        required: false
+        default: ''
   pull_request:
     types:
       - closed
@@ -29,33 +44,70 @@ jobs:
       (github.event.pull_request.merged == true &&
       startsWith(github.event.pull_request.title, 'chore(master): release '))
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       VERSION: ${{ steps.setup_env_vars.outputs.VERSION }}
       REPO_OWNER_LOWER: ${{ steps.setup_env_vars.outputs.REPO_OWNER_LOWER }}
       REPO_NAME: ${{ steps.setup_env_vars.outputs.REPO_NAME }}
       BRANCH_NAME: ${{ steps.setup_env_vars.outputs.BRANCH_NAME }}
       DEV_VERSION: ${{ steps.setup_env_vars.outputs.DEV_VERSION }}
+      RELEASE_BASELINE: ${{ steps.dev_version.outputs.released_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           fetch-tags: true
-      - name: Extract version and set environment variables
-        id: setup_env_vars        
+      - name: Validate frontend source selection
+        env:
+          FRONTEND_SOURCE_INPUT: ${{ inputs.frontend_source || 'Latest release' }}
+          FRONTEND_COMMIT_INPUT: ${{ inputs.frontend_commit || '' }}
+        run: python3 scripts/resolve_frontend_build.py --validate-only
+      - name: Set up Node for dev version calculation
+        if: github.ref_name == 'dev'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Install the pinned dev release calculator
+        if: github.ref_name == 'dev'
+        run: npm ci --prefix scripts/dev-version --ignore-scripts
+
+      - name: Calculate the dev version once for both architectures
+        id: dev_version
+        if: github.ref_name == 'dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
         run: |
+          set -Eeuo pipefail
+          git fetch --no-tags origin master:refs/remotes/origin/master
+          node scripts/dev-version/calculate.mjs \
+            --repository "$REPOSITORY" --head "$SOURCE_SHA" \
+            > "$RUNNER_TEMP/dev-version-plan.json"
+          python3 scripts/sync_dev_version.py \
+            --plan "$RUNNER_TEMP/dev-version-plan.json" --github-output "$GITHUB_OUTPUT"
+
+      - name: Extract version and set environment variables
+        id: setup_env_vars
+        env:
+          CALCULATED_VERSION: ${{ steps.dev_version.outputs.version }}
+          CALCULATED_DEV_VERSION: ${{ steps.dev_version.outputs.dev_version }}
+        run: |
+          set -Eeuo pipefail
           VERSION=$(grep -E '^version *= *' pyproject.toml | head -n 1 | cut -d '"' -f2)
           REPO_OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           REPO_NAME=$(basename "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           BRANCH_NAME=$(echo "${{ github.ref_name }}" | tr '/' '-')
           DEV_VERSION=""
           if [ "${{ github.ref_name }}" = "dev" ]; then
-            LAST_TAG=$(git tag -l --sort=-v:refname | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
-            if [ -n "$LAST_TAG" ]; then
-              DEV_COUNT=$(git rev-list --count "${LAST_TAG}..HEAD")
-            else
-              DEV_COUNT=$(git rev-list --count HEAD)
-            fi
-            DEV_VERSION="${VERSION}-dev.${DEV_COUNT}"
+            test -n "$CALCULATED_VERSION"
+            test -n "$CALCULATED_DEV_VERSION"
+            VERSION="$CALCULATED_VERSION"
+            DEV_VERSION="$CALCULATED_DEV_VERSION"
           fi
           echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
           echo "REPO_OWNER_LOWER=$REPO_OWNER_LOWER" >> $GITHUB_OUTPUT
@@ -64,6 +116,7 @@ jobs:
           echo "DEV_VERSION=$DEV_VERSION" >> $GITHUB_OUTPUT
 
   fetch-latest-tags:
+    needs: setup
     if: >
       github.event_name == 'workflow_dispatch' ||
       (github.event.pull_request.merged == true &&
@@ -72,7 +125,11 @@ jobs:
     outputs:
       SYS_STATS_TAG: ${{ steps.resolve_inputs.outputs.SYS_STATS_TAG }}
       ZILEAN_TAG: ${{ steps.resolve_inputs.outputs.ZILEAN_TAG }}
-      DUMB_FRONTEND_TAG: ${{ steps.resolve_inputs.outputs.DUMB_FRONTEND_TAG }}
+      DUMB_FRONTEND_SOURCE: ${{ steps.frontend.outputs.DUMB_FRONTEND_SOURCE }}
+      DUMB_FRONTEND_SOURCE_KIND: ${{ steps.frontend.outputs.DUMB_FRONTEND_SOURCE_KIND }}
+      DUMB_FRONTEND_REF: ${{ steps.frontend.outputs.DUMB_FRONTEND_REF }}
+      DUMB_FRONTEND_SHA: ${{ steps.frontend.outputs.DUMB_FRONTEND_SHA }}
+      DUMB_FRONTEND_PACKAGE_VERSION: ${{ steps.frontend.outputs.DUMB_FRONTEND_PACKAGE_VERSION }}
       CLI_DEBRID_TAG: ${{ steps.resolve_inputs.outputs.CLI_DEBRID_TAG }}
       RCLONE_TAG: ${{ steps.resolve_inputs.outputs.RCLONE_TAG }}
       ZURG_REF: ${{ steps.resolve_inputs.outputs.ZURG_REF }}
@@ -84,6 +141,16 @@ jobs:
       APT_REFRESH: ${{ steps.resolve_inputs.outputs.APT_REFRESH }}
       DUMB_DOCS_REF: ${{ steps.resolve_inputs.outputs.DUMB_DOCS_REF }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+      - name: Resolve immutable frontend source
+        id: frontend
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FRONTEND_SOURCE_INPUT: ${{ inputs.frontend_source || 'Latest release' }}
+          FRONTEND_COMMIT_INPUT: ${{ inputs.frontend_commit || '' }}
+        run: python3 scripts/resolve_frontend_build.py
       - name: Resolve reproducible build inputs
         id: resolve_inputs
         env:
@@ -113,8 +180,7 @@ jobs:
 
           SYS_STATS_TAG=$(latest_tag EnterpriseDB/system_stats)
           ZILEAN_TAG=$(latest_tag iPromKnight/zilean)
-          DUMB_FRONTEND_TAG=$(latest_tag nicocapalbo/dmbdb)
-          CLI_DEBRID_TAG=$(latest_tag godver3/cli_debrid)
+          CLI_DEBRID_TAG=$(latest_tag godver3/clyde)
           RCLONE_RELEASE=$(latest_tag rclone/rclone)
           RCLONE_TAG=${RCLONE_RELEASE#v}
           ZURG_REF=$(github_api https://api.github.com/repos/debridmediamanager/zurg-testing/commits/main | jq -er '.sha')
@@ -152,7 +218,7 @@ jobs:
           APT_REFRESH=$(date -u +%Y-%m-%d)
           DUMB_DOCS_REF=$(github_api https://api.github.com/repos/I-am-PUID-0/DUMB_docs/commits/master | jq -er '.sha')
 
-          for name in SYS_STATS_TAG ZILEAN_TAG DUMB_FRONTEND_TAG CLI_DEBRID_TAG RCLONE_TAG ZURG_REF \
+          for name in SYS_STATS_TAG ZILEAN_TAG CLI_DEBRID_TAG RCLONE_TAG ZURG_REF \
             GO_VERSION NPM_VERSION PNPM_VERSION PGADMIN_VERSION POETRY_VERSION APT_REFRESH DUMB_DOCS_REF; do
             value=${!name}
             [[ -n "$value" && "$value" != "null" ]] || { echo "Failed to resolve $name" >&2; exit 1; }
@@ -174,16 +240,18 @@ jobs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
 
       - name: Login (Docker Hub)
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ env.DOCKER_USER }}
           password: ${{ env.DOCKER_PASS }}
 
       - name: Connect to shared BuildKit
         id: buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           name: dumb-shared
           driver: remote
@@ -205,7 +273,7 @@ jobs:
 
       - name: Build & push by digest (amd64) with cache
         id: push
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           builder: ${{ steps.buildx.outputs.name }}
           context: .
@@ -219,7 +287,10 @@ jobs:
           build-args: |
             SYS_STATS_TAG=${{ needs.fetch-latest-tags.outputs.SYS_STATS_TAG }}
             ZILEAN_TAG=${{ needs.fetch-latest-tags.outputs.ZILEAN_TAG }}
-            DUMB_FRONTEND_TAG=${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_TAG }}
+            DUMB_FRONTEND_SOURCE_KIND=${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SOURCE_KIND }}
+            DUMB_FRONTEND_REF=${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_REF }}
+            DUMB_FRONTEND_SHA=${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SHA }}
+            DUMB_FRONTEND_PACKAGE_VERSION=${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_PACKAGE_VERSION }}
             CLI_DEBRID_TAG=${{ needs.fetch-latest-tags.outputs.CLI_DEBRID_TAG }}
             RCLONE_TAG=${{ needs.fetch-latest-tags.outputs.RCLONE_TAG }}
             ZURG_REF=${{ needs.fetch-latest-tags.outputs.ZURG_REF }}
@@ -231,6 +302,7 @@ jobs:
             APT_REFRESH=${{ needs.fetch-latest-tags.outputs.APT_REFRESH }}
             DUMB_DOCS_REF=${{ needs.fetch-latest-tags.outputs.DUMB_DOCS_REF }}
             DEV_VERSION=${{ needs.setup.outputs.DEV_VERSION }}
+            DUMB_API_VERSION=${{ github.ref_name == 'dev' && needs.setup.outputs.VERSION || '' }}
 
   build-arm64-digest:
     name: Build linux/arm64 → Docker Hub (by digest)
@@ -247,16 +319,18 @@ jobs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
 
       - name: Login (Docker Hub)
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ env.DOCKER_USER }}
           password: ${{ env.DOCKER_PASS }}
 
       - name: Connect to shared BuildKit
         id: buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           name: dumb-shared
           driver: remote
@@ -278,7 +352,7 @@ jobs:
 
       - name: Build & push by digest (arm64) with cache
         id: push
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           builder: ${{ steps.buildx.outputs.name }}
           context: .
@@ -292,7 +366,10 @@ jobs:
           build-args: |
             SYS_STATS_TAG=${{ needs.fetch-latest-tags.outputs.SYS_STATS_TAG }}
             ZILEAN_TAG=${{ needs.fetch-latest-tags.outputs.ZILEAN_TAG }}
-            DUMB_FRONTEND_TAG=${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_TAG }}
+            DUMB_FRONTEND_SOURCE_KIND=${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SOURCE_KIND }}
+            DUMB_FRONTEND_REF=${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_REF }}
+            DUMB_FRONTEND_SHA=${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SHA }}
+            DUMB_FRONTEND_PACKAGE_VERSION=${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_PACKAGE_VERSION }}
             CLI_DEBRID_TAG=${{ needs.fetch-latest-tags.outputs.CLI_DEBRID_TAG }}
             RCLONE_TAG=${{ needs.fetch-latest-tags.outputs.RCLONE_TAG }}
             ZURG_REF=${{ needs.fetch-latest-tags.outputs.ZURG_REF }}
@@ -304,6 +381,7 @@ jobs:
             APT_REFRESH=${{ needs.fetch-latest-tags.outputs.APT_REFRESH }}
             DUMB_DOCS_REF=${{ needs.fetch-latest-tags.outputs.DUMB_DOCS_REF }}
             DEV_VERSION=${{ needs.setup.outputs.DEV_VERSION }}
+            DUMB_API_VERSION=${{ github.ref_name == 'dev' && needs.setup.outputs.VERSION || '' }}
 
   build-and-push:
     needs: [setup, fetch-latest-tags, build-amd64-digest, build-arm64-digest]
@@ -324,25 +402,27 @@ jobs:
       - name: Determine Docker tags
         id: determine_tags
         run: |
-          if [ "${{ github.ref_name }}" = "master" ]; then
-            echo "DH_VERSION=docker.io/${{ env.DOCKER_USER }}/${{ env.REPO_NAME }}:${{ env.VERSION }}"    >> $GITHUB_ENV
-            echo "DH_LATEST=docker.io/${{ env.DOCKER_USER }}/${{ env.REPO_NAME }}:latest"                >> $GITHUB_ENV
-            echo "GH_VERSION=ghcr.io/${{ env.REPO_OWNER_LOWER }}/${{ env.REPO_NAME }}:${{ env.VERSION }}" >> $GITHUB_ENV
-            echo "GH_LATEST=ghcr.io/${{ env.REPO_OWNER_LOWER }}/${{ env.REPO_NAME }}:latest"             >> $GITHUB_ENV
-          else
-            echo "DH_VERSION=docker.io/${{ env.DOCKER_USER }}/${{ env.REPO_NAME }}:${{ env.BRANCH_NAME }}"    >> $GITHUB_ENV
-            echo "DH_LATEST=" >> $GITHUB_ENV
-            echo "GH_VERSION=ghcr.io/${{ env.REPO_OWNER_LOWER }}/${{ env.REPO_NAME }}:${{ env.BRANCH_NAME }}" >> $GITHUB_ENV
-            echo "GH_LATEST=" >> $GITHUB_ENV
-          fi
+          {
+            if [ "$GITHUB_REF_NAME" = "master" ]; then
+              echo "DH_VERSION=docker.io/${DOCKER_USER}/${REPO_NAME}:${VERSION}"
+              echo "DH_LATEST=docker.io/${DOCKER_USER}/${REPO_NAME}:latest"
+              echo "GH_VERSION=ghcr.io/${REPO_OWNER_LOWER}/${REPO_NAME}:${VERSION}"
+              echo "GH_LATEST=ghcr.io/${REPO_OWNER_LOWER}/${REPO_NAME}:latest"
+            else
+              echo "DH_VERSION=docker.io/${DOCKER_USER}/${REPO_NAME}:${BRANCH_NAME}"
+              echo "DH_LATEST="
+              echo "GH_VERSION=ghcr.io/${REPO_OWNER_LOWER}/${REPO_NAME}:${BRANCH_NAME}"
+              echo "GH_LATEST="
+            fi
+          } >> "$GITHUB_ENV"
 
       - name: Login (Docker Hub)
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ env.DOCKER_USER }}
           password: ${{ env.DOCKER_PASS }}
 
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Create multi-arch manifest on Docker Hub
         run: |
@@ -362,7 +442,7 @@ jobs:
           fi
 
       - name: Login (GHCR)
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -387,8 +467,23 @@ jobs:
       - name: Extract Versions from Image
         env:
           IMAGE_TAG: temp-local-image
+          EXPECTED_API_VERSION: ${{ needs.setup.outputs.VERSION }}
+          EXPECTED_DISPLAY_VERSION: ${{ needs.setup.outputs.DEV_VERSION }}
+          FRONTEND_SHA: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SHA }}
+          FRONTEND_SOURCE_KIND: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SOURCE_KIND }}
+          FRONTEND_REF: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_REF }}
+          FRONTEND_PACKAGE_VERSION: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_PACKAGE_VERSION }}
         run: |
+          set -Eeuo pipefail
+          trap 'if [ -n "${CONTAINER_ID:-}" ]; then docker stop "$CONTAINER_ID" >/dev/null 2>&1 || true; fi' EXIT
           CONTAINER_ID=$(docker run -d --rm --entrypoint /bin/sh $IMAGE_TAG -c "sleep 60")
+          docker exec -w / -e EXPECTED_SHA="$FRONTEND_SHA" -e EXPECTED_KIND="$FRONTEND_SOURCE_KIND" \
+            -e EXPECTED_REF="$FRONTEND_REF" -e EXPECTED_VERSION="$FRONTEND_PACKAGE_VERSION" \
+            "$CONTAINER_ID" /venv/bin/python -c \
+            'import os; from utils.frontend_source import read_installed_frontend_source; source=read_installed_frontend_source("/dumb/frontend"); assert source, "Missing or invalid built frontend provenance"; assert (source["commit_sha"],source["source_kind"],source["requested_ref"],source["package_version"]) == (os.environ["EXPECTED_SHA"],os.environ["EXPECTED_KIND"],os.environ["EXPECTED_REF"],os.environ["EXPECTED_VERSION"]), "Built frontend source differs from resolved inputs"'
+          docker exec -w / -e EXPECTED_API_VERSION="$EXPECTED_API_VERSION" \
+            -e EXPECTED_DISPLAY_VERSION="$EXPECTED_DISPLAY_VERSION" "$CONTAINER_ID" /venv/bin/python -c \
+            'import os; from utils.project_metadata import get_project_version; assert get_project_version("/pyproject.toml") == os.environ["EXPECTED_API_VERSION"], "Built API version differs from the resolved candidate"; assert os.environ.get("DUMB_VERSION", "") == os.environ["EXPECTED_DISPLAY_VERSION"], "Built display version differs from the resolved candidate"'
           docker exec $CONTAINER_ID test -s /usr/share/doc/dumb/LICENSE
           docker exec $CONTAINER_ID test -s /usr/share/doc/dumb/THIRD_PARTY_NOTICES.md
           docker exec $CONTAINER_ID grep -q "## Apprise" /usr/share/doc/dumb/THIRD_PARTY_NOTICES.md
@@ -404,8 +499,7 @@ jobs:
           NODE_VERSION=$(docker exec $CONTAINER_ID node -v 2>/dev/null || echo "Not Installed")
           PNPM_VERSION=$(docker exec $CONTAINER_ID pnpm -v 2>/dev/null || echo "Not Installed")
           RCLONE_VERSION=$(docker exec $CONTAINER_ID rclone version | head -n 1 | grep -oP 'v[0-9]+\.[0-9]+\.[0-9]+' 2>/dev/null || echo "Not Installed")
-          if [[ "$NODE_VERSION" != v24.* ]]; then
-            echo "Expected Node.js 24.x in the release image, found: $NODE_VERSION" >&2
+          if ! docker exec "$CONTAINER_ID" node -e "const version = process.versions.node; const match = /^24\.(\d+)\.\d+$/.exec(version); if (!match || Number(match[1]) < 15) { console.error('DUMB requires Node.js >=24.15.0 <25; found ' + process.version); process.exit(1); }"; then
             docker stop $CONTAINER_ID
             exit 1
           fi
@@ -415,25 +509,34 @@ jobs:
           echo "PNPM_VERSION=$PNPM_VERSION" >> $GITHUB_ENV
           echo "RCLONE_VERSION=$RCLONE_VERSION" >> $GITHUB_ENV
           docker stop $CONTAINER_ID
+          CONTAINER_ID=""
           docker rmi -f temp-local-image
           docker image prune -f
 
       - name: Add Job Summary for Build
         env:
           DOCKER_TAGS_ALL: ${{ env.DH_VERSION }}${{ env.DH_LATEST && ', ' || '' }}${{ env.DH_LATEST }}${{ env.GH_VERSION && ', ' || '' }}${{ env.GH_VERSION }}${{ env.GH_LATEST && ', ' || '' }}${{ env.GH_LATEST }}
-          VERSION: ${{ env.VERSION }}
+          VERSION: ${{ needs.setup.outputs.DEV_VERSION || env.VERSION }}
+          FRONTEND_SOURCE: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SOURCE }}
+          FRONTEND_REF: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_REF }}
+          FRONTEND_SHA: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SHA }}
+          FRONTEND_PACKAGE_VERSION: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_PACKAGE_VERSION }}
+          BACKEND_SHA: ${{ github.sha }}
         run: |
           echo "## Build Summary" >> $GITHUB_STEP_SUMMARY
           echo "**Build Version:** \`${{ env.VERSION }}\`" >> $GITHUB_STEP_SUMMARY
           echo "**Git Branch:** \`${{ github.ref_name }}\`" >> $GITHUB_STEP_SUMMARY
           echo "**Docker Tags:**" >> $GITHUB_STEP_SUMMARY
           echo "\`${DOCKER_TAGS_ALL}\`" >> $GITHUB_STEP_SUMMARY
+          printf "\n**Backend commit:** \`%s\`\n**Frontend repository:** \`nicocapalbo/dmbdb\`\n**Frontend source:** \`%s\`\n**Frontend ref:** \`%s\`\n**Frontend commit:** \`%s\`\n**Frontend package version:** \`%s\`\n" \
+            "$BACKEND_SHA" "$FRONTEND_SOURCE" "$FRONTEND_REF" "$FRONTEND_SHA" "$FRONTEND_PACKAGE_VERSION" >> "$GITHUB_STEP_SUMMARY"
 
   cleanup-cache:
     name: Prune shared BuildKit and legacy local cache
-    needs: [ setup, build-amd64-digest, build-arm64-digest ]
+    needs: [ setup, fetch-latest-tags, build-amd64-digest, build-arm64-digest ]
     if: >
       always() &&
+      needs.setup.result == 'success' && needs.fetch-latest-tags.result == 'success' &&
       (github.event_name == 'workflow_dispatch' ||
       (github.event.pull_request.merged == true &&
       startsWith(github.event.pull_request.title, 'chore(master): release ')))
@@ -444,7 +547,7 @@ jobs:
     steps:
       - name: Connect to shared BuildKit
         id: buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           name: dumb-shared
           driver: remote
@@ -678,8 +781,8 @@ jobs:
                $DISCORD_WEBHOOK_URL
 
   announce-dev:
-    needs: [build-and-push, setup]
-    if: github.ref_name == 'dev'
+    needs: [build-and-push, setup, fetch-latest-tags]
+    if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -687,6 +790,7 @@ jobs:
       - name: Checkout code (full history)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           fetch-tags: true
       - name: Post dev announcement to Discord
@@ -696,6 +800,10 @@ jobs:
           DEV_VERSION: ${{ needs.setup.outputs.DEV_VERSION }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          FRONTEND_SOURCE: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SOURCE }}
+          FRONTEND_REF: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_REF }}
+          FRONTEND_SHA: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_SHA }}
+          FRONTEND_PACKAGE_VERSION: ${{ needs.fetch-latest-tags.outputs.DUMB_FRONTEND_PACKAGE_VERSION }}
         run: |
           set -Eeuo pipefail
 
@@ -717,11 +825,11 @@ jobs:
 
           COMMITS=$(git log ${RANGE} --pretty=format:"- %s ([%h](https://github.com/${REPO}/commit/%H))")
           if [[ -z "${COMMITS}" ]]; then
-            COMMITS="- (no new commits since last release)"
+            COMMITS="- (no new backend commits)"
           fi
 
           export COMMITS BASE_LABEL
-          ANNOUNCEMENT_BODY=" <@&1360221114541805578> $(python -c 'import os; version=os.environ.get("DEV_VERSION") or os.environ.get("VERSION","dev"); commits=os.environ.get("COMMITS","").strip(); base=os.environ.get("BASE_LABEL","").strip(); header=f"🛠️ **Dev Branch Update** (version `{version}`)\n"; label=(f"{base}\n" if base else ""); body=header+label+commits; max_len=1900; print(body[:max_len-3].rstrip()+"..." if len(body)>max_len else body)')"
+          ANNOUNCEMENT_BODY=" <@&1360221114541805578> $(python -c 'import os; version=os.environ.get("DEV_VERSION") or os.environ.get("VERSION","dev"); commits=os.environ.get("COMMITS","").strip(); base=os.environ.get("BASE_LABEL","").strip(); source=os.environ.get("FRONTEND_SOURCE","release"); ref=os.environ.get("FRONTEND_REF",""); frontend_sha=os.environ.get("FRONTEND_SHA",""); package=os.environ.get("FRONTEND_PACKAGE_VERSION",""); header=f"🛠️ **Dev Branch Update** (version `{version}`)\n"; frontend=f"**Frontend:** {source} / {ref} / v{package}\nCommit: {frontend_sha}\n"; label=(f"{base}\n" if base else ""); body=header+frontend+label+commits; max_len=1900; print(body[:max_len-3].rstrip()+"..." if len(body)>max_len else body)')"
 
           ESCAPED_BODY=$(echo "$ANNOUNCEMENT_BODY" | jq -Rsa .)
           curl -H "Content-Type: application/json" \

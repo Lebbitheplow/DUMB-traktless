@@ -34,7 +34,7 @@ jobs:
           RIVEN_TAG=$(curl -s https://api.github.com/repos/rivenmedia/riven/releases/latest | jq -r .tag_name)
           RIVEN_FRONTEND_TAG=$(curl -s https://api.github.com/repos/rivenmedia/riven-frontend/releases/latest | jq -r .tag_name)
           DUMB_FRONTEND_TAG=$(curl -s https://api.github.com/repos/nicocapalbo/dmbdb/releases/latest | jq -r .tag_name)
-          CLI_DEBRID_TAG=$(curl -s https://api.github.com/repos/godver3/cli_debrid/releases/latest | jq -r .tag_name)
+          CLI_DEBRID_TAG=$(curl -fsSL https://api.github.com/repos/godver3/clyde/releases/latest | jq -er .tag_name)
 
           echo "CLI_DEBRID_TAG=$CLI_DEBRID_TAG" >> $GITHUB_ENV
           echo "ZILEAN_TAG=$ZILEAN_TAG" >> $GITHUB_ENV
@@ -98,7 +98,7 @@ jobs:
     if: ${{ needs.check-latest-tags.outputs.update_found == 'true' }}
     steps:      
       - name: Trigger Docker CI if new versions found
-        uses: benc-uk/workflow-dispatch@31e2b3319479a63f0ab15bf800eff9e913504e26 # v1.3.2
+        uses: benc-uk/workflow-dispatch@d004979be141727c7a17c28f603e2facc40d0855 # v1.3.3
         with:
           workflow: Docker Image CI
           token: ${{ secrets.GITHUB_TOKEN }}

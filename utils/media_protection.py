@@ -390,6 +390,51 @@ class PlexAdapter(MediaServerAdapter):
 
 
 class MediaBrowserAdapter(MediaServerAdapter):
+    @staticmethod
+    def _normalise_jellyfin_dto(value):
+        """Support Jellyfin 12 camelCase without treating playback as idle.
+
+        Only fields consumed by this adapter are normalized; unknown library
+        options and user settings retain their names and values for round trips.
+        Contradictory aliases fail closed rather than choosing an idle value.
+        """
+        names = {
+            "NowPlayingItem",
+            "Id",
+            "ItemId",
+            "Name",
+            "Key",
+            "Description",
+            "Category",
+            "State",
+            "Triggers",
+            "LibraryOptions",
+            "EnableRealtimeMonitor",
+            "Locations",
+            "Items",
+        }
+        if isinstance(value, list):
+            return [MediaBrowserAdapter._normalise_jellyfin_dto(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result = {
+            key: MediaBrowserAdapter._normalise_jellyfin_dto(item)
+            for key, item in value.items()
+        }
+        for canonical in names:
+            alias = canonical[0].lower() + canonical[1:]
+            if alias not in result:
+                continue
+            if canonical in result and (
+                type(result[canonical]) is not type(result[alias])
+                or result[canonical] != result[alias]
+            ):
+                raise RuntimeError(
+                    "The media server returned conflicting activity/configuration fields"
+                )
+            result[canonical] = result.pop(alias)
+        return result
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         host = str(self.config.get("host") or "127.0.0.1")
@@ -400,8 +445,16 @@ class MediaBrowserAdapter(MediaServerAdapter):
     def _request(self, method: str, path: str, **kwargs):
         if not self.api_key:
             raise RuntimeError(f"{self.key.title()} API key is not configured")
+        if any(
+            ord(character) < 32 or ord(character) >= 127 for character in self.api_key
+        ):
+            raise RuntimeError(
+                "The media server API key contains invalid header characters"
+            )
         headers = dict(kwargs.pop("headers", {}) or {})
         headers["X-Emby-Token"] = self.api_key
+        if self.key == "jellyfin":
+            headers["Authorization"] = f"MediaBrowser Token={json.dumps(self.api_key)}"
         response = requests.request(
             method,
             f"{self.base_url}{path}",
@@ -412,7 +465,8 @@ class MediaBrowserAdapter(MediaServerAdapter):
         response.raise_for_status()
         if not response.content:
             return None
-        return response.json()
+        value = response.json()
+        return self._normalise_jellyfin_dto(value) if self.key == "jellyfin" else value
 
     @staticmethod
     def _scan_tasks(tasks: list[dict]) -> list[dict]:
@@ -431,9 +485,18 @@ class MediaBrowserAdapter(MediaServerAdapter):
             sessions = self._request("GET", "/Sessions") or []
             active = [session for session in sessions if session.get("NowPlayingItem")]
             tasks = self._request("GET", "/ScheduledTasks") or []
+            scan_tasks = self._scan_tasks(tasks)
+            if any(
+                not isinstance(task.get("State"), str)
+                or task["State"].lower() not in {"idle", "running", "cancelling"}
+                for task in scan_tasks
+            ):
+                raise RuntimeError(
+                    "The media server returned an unsupported library-scan activity state"
+                )
             running = [
                 task
-                for task in self._scan_tasks(tasks)
+                for task in scan_tasks
                 if str(task.get("State") or "").lower() in {"running", "cancelling"}
             ]
             busy = bool(active or running)
@@ -683,6 +746,20 @@ class MediaProtectionManager:
                 if config.get(field):
                     mounts.add(os.path.normpath(config[field]))
         elif key in {"infinidysk", "zurg"}:
+            if key == "infinidysk":
+                from utils.infinidysk_v2_topology import is_v2, selected_topology
+
+                if is_v2(config):
+                    instances = (CONFIG_MANAGER.get("rclone") or {}).get(
+                        "instances", {}
+                    )
+                    return {
+                        item["path"] for item in selected_topology(config, instances)
+                    } or {
+                        os.path.normpath(
+                            config.get("mount_path") or "/mnt/debrid/infinidysk"
+                        )
+                    }
             rclone_instances = (CONFIG_MANAGER.get("rclone", {}) or {}).get(
                 "instances", {}
             ) or {}
@@ -707,6 +784,7 @@ class MediaProtectionManager:
         if (
             key not in STORAGE_KEYS
             or not config
+            or not config.get("enabled")
             or not _global_config().get("enabled", True)
         ):
             return []
@@ -978,6 +1056,13 @@ class MediaProtectionManager:
         except Exception:
             return False
         key, config = _process_config(process_name)
+        if key == "infinidysk":
+            from utils.infinidysk_v2_topology import is_v2, delivery_mount_ready
+
+            if is_v2(config) and not delivery_mount_ready(
+                config, (CONFIG_MANAGER.get("rclone") or {}).get("instances", {})
+            ):
+                return False
         for mount_path in self._mounts_for_target(key, config or {}):
             if not os.path.ismount(mount_path):
                 return False
@@ -1070,10 +1155,15 @@ class MediaProtectionManager:
                 )
                 if not current_state or current_state.get("stopped_by_dumb"):
                     return False
+                _, target_config = _process_config(current.get("target_process"))
+                if not target_config or not target_config.get("enabled"):
+                    return False
             if not self._is_running(process_name):
                 return False
             policy = protection_policy(process_name)
-            if not policy.get("stop_when_idle_on_outage", True):
+            if not policy.get("enabled") or not policy.get(
+                "stop_when_idle_on_outage", True
+            ):
                 return False
             activity = build_adapter(
                 state.get("key"), process_name, self.logger
@@ -1110,6 +1200,9 @@ class MediaProtectionManager:
                     in {"active", "waiting_for_recovery", "recovery_failed"}
                 ]
             for token, incident in active:
+                if self._retire_unused_incident(token):
+                    stable_since.pop(token, None)
+                    continue
                 if incident.get("status") == "recovery_failed" and time.time() < float(
                     incident.get("next_recovery_attempt_at") or 0
                 ):
@@ -1154,6 +1247,36 @@ class MediaProtectionManager:
                 else:
                     stable_since.pop(token, None)
             self._stop_event.wait(interval)
+
+    def _retire_unused_incident(self, token: str) -> bool:
+        """Retain recovery evidence unless an inactive target had no side effects."""
+        with INFINIDYSK_MIGRATION_ADMISSION_LOCK:
+            if infinidysk_namespace_migration_active():
+                return False
+            with self.lock:
+                incident = self.incidents.get(token)
+                if (
+                    not incident
+                    or incident.get("status") != "waiting_for_recovery"
+                    or incident.get("awaiting_operation_completion")
+                    or incident.get("operation_interrupted_at")
+                ):
+                    return False
+                _, config = _process_config(incident.get("target_process"))
+                if config and config.get("enabled"):
+                    return False
+                if any(
+                    entry.get("stopped_by_dumb")
+                    or entry.get("guard_snapshot")
+                    or entry.get("guard_error")
+                    for entry in incident.get("media_servers", [])
+                ):
+                    return False
+                incident["status"] = "recovered"
+                incident["recovered_at"] = time.time()
+                incident["resolution"] = "inactive_target_without_side_effects"
+                self._save()
+                return True
 
     def status(self, process_name: str | None = None) -> dict:
         root = _global_config()
