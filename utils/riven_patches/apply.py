@@ -6,7 +6,7 @@ DUMB does not vendor Riven - it downloads a `rivenmedia/riven` archive into
 `clear_on_update: true` (protecting only `/riven/backend/data`), everything under
 `src/` is wiped each time. This module re-applies our local fixes afterwards.
 
-Five groups of changes, all against Riven v0.23.6:
+Thirteen groups of changes, all against Riven v0.23.6:
 
 1. TMDB/TVDB indexer backport - replaces `TraktIndexer` with the `IndexerService`
    composite backported from Riven v1.0.0, so indexing no longer needs Trakt.
@@ -26,6 +26,33 @@ Five groups of changes, all against Riven v0.23.6:
    RealDebridError. Also maps 402/451, which RD returns for DMCA-blocked hashes.
 5. Overseerr efficiency - prefer the `imdbId` already present on the request
    payload instead of issuing a second Overseerr lookup per pending item.
+6. Release language - keep the country flags Torrentio lists for each release
+   (upstream drops them) and, for titles that are originally English, prefer
+   releases with no other language. `scraping.prefer_original_english` turns it
+   off; `scraping.reject_foreign_only` refuses releases with no sign of English.
+   Before a release is accepted its real audio tracks are read as well, and it is
+   refused if none is the original language or English
+   (`scraping.check_audio_tracks`).
+7. In-use torrents - AllDebrid gives a hash the same magnet id each time, so the
+   cache check's add-then-delete removed torrents the library was streaming.
+   Torrents that a movie or episode is served from are no longer deleted.
+8. Link health - a scheduled check for symlinks whose target is gone or cannot
+   be read. `symlink.link_health_mode` is `off`, `report` (default) or `repair`.
+   Replacements take every second scrape slot instead of joining the backlog.
+9. Refused torrents - when AllDebrid takes no torrents at all (a full account, an
+   outage), upstream blacklists every release it tries. Wait and retry instead,
+   and clear no dead links meanwhile.
+10. Real-Debrid adds - it refuses magnets without a name, and upstream sends only
+   the hash. Send the release name, and tell a blocked release from an account
+   that is on hold. See `realdebrid_adds.py`.
+11. Pacing - space adds out, cap the backlog per hour, and let new requests go first.
+12. Removing anime - links are created in `anime_movies`/`anime_shows` only when
+   `symlink.separate_anime_dirs` is on, but upstream always looks for them there when
+   a title is removed. With the setting off nothing was found, removal still counted
+   as done, and the links stayed in the library with no Riven item behind them.
+13. Servable releases - with Real-Debrid as the only service, leave out releases whose
+   title or file name it refuses before `scraping.bucket_limit` picks the best few.
+   See `servable.py`. Also reads Comet's release names and flags properly.
 
 Idempotent: safe to run repeatedly. Fails loudly and names the file if an anchor
 is missing, which means upstream changed that code and the patch needs reviewing
@@ -52,6 +79,14 @@ except ImportError:  # pragma: no cover - standalone execution
     logger = None
 
 HERE = Path(__file__).resolve().parent
+
+try:
+    from utils.riven_patches.debrid_patches import DEBRID_PATCHES
+    from utils.riven_patches.playback_patches import PLAYBACK_PATCHES
+except ImportError:  # pragma: no cover - standalone execution
+    sys.path.insert(0, str(HERE))
+    from debrid_patches import DEBRID_PATCHES
+    from playback_patches import PLAYBACK_PATCHES
 FILES = HERE / "files"
 
 DEFAULT_CONFIG_DIR = "/riven/backend"
@@ -327,6 +362,25 @@ PATCHES = [
         "                # Fallback: fetch from Overseerr API\n"
         "                imdb_id = self.get_imdb_id(item.media)",
     ),
+    # -- 12. Removing anime -------------------------------------------------
+    (
+        "anime-removal",
+        "program/symlink.py",
+        "self.library_path_anime_shows if self.settings.separate_anime_dirs and item.is_anime",
+        "base_path = self.library_path_anime_shows if item.is_anime else self.library_path_shows",
+        "base_path = self.library_path_anime_shows if self.settings.separate_anime_dirs and item.is_anime"
+        " else self.library_path_shows",
+    ),
+    (
+        "anime-removal",
+        "program/symlink.py",
+        "self.library_path_anime_movies if self.settings.separate_anime_dirs and item.is_anime",
+        "base_path = self.library_path_anime_movies if item.is_anime else self.library_path_movies",
+        "base_path = self.library_path_anime_movies if self.settings.separate_anime_dirs and item.is_anime"
+        " else self.library_path_movies",
+    ),
+    *PLAYBACK_PATCHES,
+    *DEBRID_PATCHES,
 ]
 
 

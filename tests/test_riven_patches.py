@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from utils.riven_patches.apply import (
     FILES,
@@ -117,6 +118,24 @@ class RivenPatchTests(unittest.TestCase):
 
         self.assertFalse(success)
         self.assertIn("Riven source not found", error)
+
+    def test_removing_anime_looks_where_its_links_were_created(self):
+        snippets = [new for group, _p, _m, _o, new in PATCHES if group == "anime-removal"]
+        self.assertEqual(len(snippets), 2)
+        for snippet, kind in zip(snippets, ("shows", "movies")):
+            for separate, anime, expected in (
+                (False, True, kind),
+                (False, False, kind),
+                (True, True, f"anime_{kind}"),
+                (True, False, kind),
+            ):
+                symlinker = SimpleNamespace(
+                    settings=SimpleNamespace(separate_anime_dirs=separate),
+                    **{f"library_path_{name}": name for name in (kind, f"anime_{kind}")},
+                )
+                scope = {"self": symlinker, "item": SimpleNamespace(is_anime=anime)}
+                exec(snippet, scope)  # noqa: S102 - our own patch text
+                self.assertEqual(scope["base_path"], expected)
 
 
 if __name__ == "__main__":
