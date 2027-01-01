@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
-ARG RCLONE_TAG=latest
+# Not 1.76.0 or 1.76.1: they reject zurg's ranged replies ("Content-Length does not match
+# expected size"), so no Real-Debrid file can be read.
+ARG RCLONE_TAG=1.75.1
 ARG GO_VERSION=1.27.2
 ARG DUMB_DOCS_REF=master
 
